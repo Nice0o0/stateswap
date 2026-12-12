@@ -313,7 +313,7 @@ def archive_package(pkg_dir: Path, ext: str) -> tuple[Path, Path]:
             h.update(chunk)
     digest = h.hexdigest()
     sha_file = DIST_DIR / f"{archive.name}.sha256"
-    sha_file.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+    sha_file.write_text(f"{digest}  {archive.name}\n", encoding="utf-8", newline="\n")
 
     size_mb = archive.stat().st_size / (1024 * 1024)
     print(f"[build_release] Packaged {archive.name} ({size_mb:.2f} MB) sha256={digest}", flush=True)
