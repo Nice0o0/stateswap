@@ -258,18 +258,33 @@ def smoke_test(pkg_dir: Path, version: str, is_win: bool) -> None:
         raise RuntimeError(f"Executable not found: {exe}")
 
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-    run_kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "env": env, "check": True}
 
-    ver = subprocess.run([str(exe), "--version"], **run_kw)
+    def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Smoke command failed ({res.returncode}): {args}\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+        return res
+
+    ver = _run([str(exe), "--version"])
     out = (ver.stdout + ver.stderr).strip()
     if f"stateswap {version}" not in out:
         raise RuntimeError(f"Unexpected --version output: {out!r}")
 
-    serve_help = subprocess.run([str(exe), "serve", "--help"], **run_kw)
+    serve_help = _run([str(exe), "serve", "--help"])
     if "--lightning-url" not in (serve_help.stdout or ""):
         raise RuntimeError("`stateswap serve --help` missing --lightning-url")
 
-    train_help = subprocess.run([str(exe), "train", "--help"], **run_kw)
+    train_help = _run([str(exe), "train", "--help"])
     if "--optimizer" not in (train_help.stdout or ""):
         raise RuntimeError("`stateswap train --help` missing --optimizer")
 

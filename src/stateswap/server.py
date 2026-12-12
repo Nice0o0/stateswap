@@ -850,6 +850,13 @@ def create_app(
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
     ap = argparse.ArgumentParser(description="stateswap OpenAI-compatible server")
     ap.add_argument(
         "--backend",

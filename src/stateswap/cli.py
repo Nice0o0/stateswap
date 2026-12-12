@@ -9,7 +9,19 @@ import sys
 from . import __version__
 
 
+def _configure_stdio() -> None:
+    """避免英文 Windows（cp1252）冻结进程输出中文帮助/日志时触发 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def main() -> None:
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         prog="stateswap",
         description="One RWKV-7 base model, many persona states.",
