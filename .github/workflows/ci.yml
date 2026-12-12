@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  test-zero-torch:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,8 +16,27 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      # torch CPU 版先行安装，避免 -e . 拉取体积巨大的 CUDA 轮子
-      - name: Install dependencies
+      - name: Install zero-PyTorch dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check src scripts tests tools
+
+      - name: Zero-PyTorch tests (Lightning backend + pth_io + server)
+        run: pytest tests/test_lightning.py -q
+
+  test-full-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # torch CPU 版先行安装，避免 -e ".[fla]" 拉取体积巨大的 CUDA 轮子
+      - name: Install dependencies (with fla research stack)
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           # fla 0.5.2 的 fla/models/__init__ 无条件全量导入所有模型，链到 ops/abc
@@ -25,14 +44,8 @@ jobs:
           # 所以 CPU CI 必须能 import triton（仅导入、不编译内核；CPU 轮子 torch
           # 不自带 triton，显式安装）。Windows 用户装 triton-windows，不受影响。
           pip install triton
-          pip install -e .
-          # httpx 供 fastapi.testclient 使用（tests/test_server.py 的 HTTP 层用例）；
-          # 不要依赖 fastapi 的间接依赖，显式装以便版本可见。
-          pip install pytest ruff httpx
-
-      - name: Lint
-        run: ruff check src scripts tests
+          pip install -e ".[fla,dev]"
 
       # GPU / 本地权重相关的重测试标记为 slow，CI 自动跳过
-      - name: Tests (CPU)
+      - name: Tests (CPU, all backends)
         run: pytest -m "not slow" -q

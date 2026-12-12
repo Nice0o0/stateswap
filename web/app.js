@@ -378,8 +378,9 @@ async function refreshStateStrip() {
 function renderStateStrip(d) {
   const strip = $("state-strip");
   strip.innerHTML = "";
-  const maxNorm = Math.max(...d.layers.map((l) => l.norm), 1e-9);
-  for (const l of d.layers) {
+  const layers = Array.isArray(d.layers) ? d.layers : [];
+  const maxNorm = Math.max(...layers.map((l) => l.norm), 1e-9);
+  for (const l of layers) {
     const c = document.createElement("div");
     c.className = "state-cell";
     c.style.height = `${18 + Math.round((l.norm / maxNorm) * 46)}px`;
@@ -390,7 +391,9 @@ function renderStateStrip(d) {
   }
   const cap = document.createElement("span");
   cap.className = "state-cap muted";
-  cap.textContent = `${d.persona} · ${d.turns} 轮 · 柱高=层范数 · 颜色=与 S₀ 锚定度`;
+  cap.textContent = d.note
+    ? `${d.persona} · ${d.turns} 轮 · ${d.note}`
+    : `${d.persona} · ${d.turns} 轮 · 柱高=层范数 · 颜色=与 S₀ 锚定度`;
   strip.appendChild(cap);
 }
 
@@ -675,10 +678,11 @@ async function pollTrain() {
 (async () => {
   // 引擎加载（权重 + 内核预热）可能需要几十秒：轮询 /health 直到就绪
   let ready = false;
+  let backend = "";
   for (let i = 0; i < 90; i++) {
     try {
       const h = await fetch("/health").then((r) => r.json());
-      if (h.engine_ready) { ready = true; break; }
+      if (h.engine_ready) { ready = true; backend = h.backend || ""; break; }
       setStatus(false, "引擎加载中…");
     } catch {
       setStatus(false, "连接中…");
@@ -687,12 +691,12 @@ async function pollTrain() {
   }
   if (!ready) {
     setStatus(false, "服务不可达");
-    addSystemNote("⚠ 无法连接 stateswap 服务，请确认服务器已启动（python -m stateswap.server ...）");
+    addSystemNote("⚠ 无法连接 stateswap 服务，请确认服务器已启动（stateswap serve ...）");
     return;
   }
   try {
     state.ready = true;
-    setStatus(true, "服务正常");
+    setStatus(true, backend ? `服务正常（${backend}）` : "服务正常");
     await loadPersonas();
     await loadSessions();
     if (state.sessions.length) {

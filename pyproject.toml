@@ -1,28 +1,32 @@
 [project]
 name = "stateswap"
-version = "0.2.0"
+version = "0.3.0"
 description = "One RWKV-7 base model, many personas: train 6MB initial states (S0) and hot-swap them at serving time"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Nice" }]
 keywords = ["rwkv", "state-tuning", "llm", "inference", "persona"]
+# 默认零 PyTorch 依赖：通过原生 C++ CUDA 后端 RWKV Lightning CUDA 驱动推理与状态微调，
+# 也支持 PyInstaller 直接打包成独立 Release 可执行程序。
+# 需要复现旧版 PyTorch/fla 研究脚本时请额外安装 `.[fla]`（及 torch）。
 dependencies = [
+    "numpy>=1.26",
+    "fastapi>=0.110",
+    "uvicorn[standard]",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+fla = [
     "transformers>=4.48,<6",   # 5.x 的 tied-weight 记账已适配（见 convert.py）
     "flash-linear-attention>=0.5",
     "einops",                  # fla 的 RWKV-7 实现 import 时即需要
     "safetensors",
-    "fastapi>=0.110",
-    "uvicorn[standard]",
-    # accelerate / numpy / tqdm 零引用，已移除（此前只是声明未使用）
 ]
-
-# torch 不在此声明：Windows 需要手动安装 cu128 轮子（Blackwell 必需），
-# 见 README 快速上手；Linux/CI 直接 `pip install torch`（CPU 版）即可。
-
-[project.optional-dependencies]
 windows = ["triton-windows>=3.8"]
-dev = ["pytest", "ruff", "httpx"]   # httpx 供 fastapi.testclient（HTTP 层测试）
+dev = ["pytest", "ruff", "httpx"]
+release = ["pyinstaller>=6.10"]
 
 [project.scripts]
 stateswap = "stateswap.cli:main"

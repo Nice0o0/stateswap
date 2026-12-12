@@ -14,7 +14,48 @@
 | Python | **3.12** | 用 [uv](https://docs.astral.sh/uv/) 管理；3.10 必炸（见 FAQ），3.11 未验证 |
 | 磁盘 | ≥15GB | 模型权重 + 转换产物 |
 
-## 1. 安装
+## 1. 最简方式：下载 Release 成品 + RWKV Lightning CUDA（推荐，零 Python / 零 PyTorch）
+
+如果你只是想体验人格热切换、WebUI 聊天、人格混合与状态微调，**不需要安装 Python、PyTorch 或 Triton，也不需要转换 `.pth` 模型**：
+
+1. **下载 `stateswap` 预编译成品**：前往 [GitHub Releases](https://github.com/Nice0o0/stateswap/releases) 下载对应系统的压缩包（Windows 为 `stateswap-v*-windows-x64.zip`，Linux 为 `stateswap-v*-linux-x64.tar.gz`）并解压。压缩包已内置 WebUI、示例人格（`neko-1.5b`、`zh2en-1.5b`）和示例数据集。
+2. **下载 RWKV Lightning CUDA 后端**：前往 [Alic-Li/rwkv_lightning_cuda Releases](https://github.com/Alic-Li/rwkv_lightning_cuda/releases) 下载对应系统的 CUDA 预编译包（内含 `rwkv_lighting_cuda` 与 `rwkv_state_tune`），解压后放入 `stateswap` 目录下的 `lightning/` 子目录（或任意你喜欢的目录）。
+3. **下载 RWKV-7 底座 `.pth` 权重**：从 [ModelScope 镜像](https://modelscope.cn/models/RWKV/rwkv-7-world) 或 HuggingFace `BlinkDL/rwkv-7-world` / `BlinkDL/rwkv7-g1` 下载 `.pth` 文件（推荐 1.5B 起步，无需格式转换）。
+4. **启动服务**（二选一）：
+
+```bash
+# 方式 A：由 stateswap 自动拉起本地 rwkv_lighting_cuda（推荐）
+# Windows（若已解压到 ./lightning/，可省略 --lightning-dir）
+stateswap.exe serve --lightning-dir .\lightning --model D:\models\RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth --port 8000
+
+# Linux
+./stateswap serve --lightning-dir ./lightning --model /path/to/RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth --port 8000
+
+# 方式 B：连接你已单独启动的 rwkv_lighting_cuda 服务
+./stateswap serve --lightning-url http://127.0.0.1:8001 --port 8000
+```
+
+也可以设置环境变量后直接运行 `start_webui.bat` / `./start_webui.sh`：
+
+```bash
+# Windows cmd
+set STATESWAP_LIGHTNING_DIR=.\lightning
+set STATESWAP_MODEL=D:\models\RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth
+start_webui.bat
+
+# Linux
+STATESWAP_LIGHTNING_DIR=./lightning STATESWAP_MODEL=/path/to/model.pth ./start_webui.sh
+```
+
+浏览器打开 **http://127.0.0.1:8000** 即可使用（WebUI 内置聊天、人格混合与基于 `rwkv_state_tune` 的零 PyTorch 状态训练；也可在终端运行 `stateswap chat ...` 或 `stateswap train ...`）。
+
+> **说明**：`stateswap` 的 Release 包**不内置** `rwkv_lightning_cuda` 的 CUDA 二进制，避免重复分发大体积 CUDA 运行时，同时让你随时升级最新版 Lightning CUDA。
+
+---
+
+## 1b. 从源码安装（旧版 PyTorch + `fla` 后端，复现研究脚本用）
+
+如果你需要跑 `scripts/probe_*.py` 等历史研究脚本，或使用 PyTorch 版训练/低秩外科工具，请按本节安装 `fla` 可选依赖（如果从源码只用 Lightning 后端，直接 `uv pip install -e .` 即可，无需装 PyTorch）：
 
 ```bash
 # 克隆并进入项目
@@ -27,9 +68,9 @@ uv venv --python 3.12 .venv
 # 2) 安装 PyTorch（CUDA 12.8 轮子，Blackwell 显卡必须）
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
 
-# 3) 安装其余依赖（Windows 需 triton-windows；Linux 直接装 -e . 即可，如缺 triton 可另装 triton）
+# 3) 安装其余依赖（Windows 需 triton-windows；Linux 如缺 triton 可另装 triton）
 uv pip install triton-windows        # Linux 用户跳过这行
-uv pip install -e .
+uv pip install -e ".[fla]"
 
 # 4) 验证 GPU 可用
 .venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
@@ -37,7 +78,7 @@ uv pip install -e .
 
 预期输出类似：`2.11.0+cu128 True NVIDIA GeForce RTX 5070 Ti`。
 
-## 2. 获取并转换模型
+## 2. 获取并转换模型（仅 `--backend fla` 需要转换）
 
 stateswap 使用 RWKV-7 World 系列开源权重。从 [ModelScope 镜像](https://modelscope.cn/models/RWKV/rwkv-7-world)（国内直连快）或 HuggingFace `BlinkDL/rwkv-7-world` 下载 `.pth` 权重，然后转换成内部格式：
 
@@ -58,16 +99,16 @@ python scripts/convert_model.py --pth RWKV-x070-World-1.5B-v3-20250127-ctx4096.p
 脚本自动选择虚拟环境、加载默认底座并打开浏览器。可用环境变量覆盖：
 
 ```bash
-# Windows（cmd）
-set STATESWAP_MODEL=models/rwkv7-0.4b-world-hf && set STATESWAP_PORT=8001 && start_webui.bat
-# Linux
-STATESWAP_PORT=8001 bash start_webui.sh
+# Windows（cmd，旧版 fla 后端）
+set STATESWAP_BACKEND=fla && set STATESWAP_MODEL=models/rwkv7-0.4b-world-hf && set STATESWAP_PORT=8001 && start_webui.bat
+# Linux（旧版 fla 后端）
+STATESWAP_BACKEND=fla STATESWAP_PORT=8001 bash start_webui.sh
 ```
 
-**手动启动**（等价于脚本做的事）：
+**手动启动**（旧版 `fla` 后端；默认 Lightning 后端见第 1 节）：
 
 ```bash
-python -m stateswap.server --model models/rwkv7-1.5b-world-hf --persona-dir personas --port 8000
+python -m stateswap.server --backend fla --model models/rwkv7-1.5b-world-hf --persona-dir personas --port 8000
 ```
 
 - 局域网访问：加 `--host 0.0.0.0`（无鉴权，仅限可信网络）

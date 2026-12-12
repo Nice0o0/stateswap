@@ -36,3 +36,10 @@ personas/scaling-*
 # 外部工具在工作区留下的临时文件
 recipes.json
 
+# PyInstaller / Release 构建产物
+build/
+dist/
+*.spec
+release-staging/
+
+

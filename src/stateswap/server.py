@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
+import sys
 import threading
 import time
 import uuid
@@ -21,6 +23,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -31,7 +34,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from . import __version__
-from .engine import MAX_CONTEXT_REPLAY, MAX_NEW_TOKENS_LIMIT, Engine, SessionBusy
+from .common import MAX_CONTEXT_REPLAY, MAX_NEW_TOKENS_LIMIT, SessionBusy
 from .safety import content_disposition, safe_join, validate_name
 
 MAX_CONTEXT_REPLAY_LIMIT = MAX_CONTEXT_REPLAY
@@ -97,10 +100,10 @@ class TrainRequest(BaseModel):
 
 @dataclass(frozen=True)
 class ProjectPaths:
-    """项目里被服务层读写的目录（统一解析，避免 __file__ 在 wheel 安装下指错）。
+    """项目里被服务层读写的目录（统一解析，兼容源码仓库、wheel 安装与 PyInstaller 独立可执行包）。
 
-    显式传 root 时所有子目录都相对它；不传时优先用当前工作目录（仓库布局），
-    退回到包所在位置的上两级。
+    - 可写目录（data/、personas/）：始终相对 `root`（打包态默认取可执行文件所在目录）。
+    - 只读内置资产（web/、vendor/ 词表）：优先读 `root` 下，打包态回退到 `sys._MEIPASS`。
     """
 
     root: Path | None = None
@@ -108,10 +111,21 @@ class ProjectPaths:
     def __post_init__(self) -> None:
         root = self.root
         if root is None:
-            cwd = Path.cwd()
-            root = cwd if (cwd / "src" / "stateswap").is_dir() or (cwd / "web").is_dir() \
-                else Path(__file__).resolve().parents[2]
+            if getattr(sys, "frozen", False):
+                root = Path(sys.executable).resolve().parent
+            else:
+                cwd = Path.cwd()
+                root = (
+                    cwd
+                    if (cwd / "src" / "stateswap").is_dir() or (cwd / "web").is_dir()
+                    else Path(__file__).resolve().parents[2]
+                )
         object.__setattr__(self, "root", Path(root).resolve())
+
+    @property
+    def _bundle_root(self) -> Path | None:
+        meipass = getattr(sys, "_MEIPASS", None)
+        return Path(meipass).resolve() if meipass else None
 
     @property
     def data(self) -> Path:
@@ -123,65 +137,121 @@ class ProjectPaths:
 
     @property
     def vocab(self) -> Path:
-        return self.root / "vendor" / "rwkv_vocab_v20230424.txt"
+        direct = self.root / "vendor" / "rwkv_vocab_v20230424.txt"
+        if direct.is_file():
+            return direct
+        if self._bundle_root is not None:
+            bundled = self._bundle_root / "vendor" / "rwkv_vocab_v20230424.txt"
+            if bundled.is_file():
+                return bundled
+        return direct
 
     @property
     def web(self) -> Path:
-        return self.root / "web"
+        direct = self.root / "web"
+        if direct.is_dir():
+            return direct
+        if self._bundle_root is not None:
+            bundled = self._bundle_root / "web"
+            if bundled.is_dir():
+                return bundled
+        return direct
 
 
 def create_app(
-    model_dir: str,
-    vocab: str,
+    model_dir: str | None = None,
+    vocab: str | None = None,
     persona_dirs: list[str] | None = None,
     persona_dir: str | None = None,
     paths: ProjectPaths | None = None,
     engine_factory=None,
+    *,
+    backend: str = "lightning",
+    lightning_url: str | None = None,
+    lightning_dir: str | None = None,
+    lightning_bin: str | None = None,
+    lightning_password: str | None = None,
+    wkv32: bool = False,
 ) -> FastAPI:
-    """engine_factory 仅供测试注入：默认构造真 Engine（加载权重），
-    测试里传一个返回假引擎的 callable 即可在不加载模型的情况下跑 HTTP 层用例。"""
+    """engine_factory 仅供测试注入：默认按 `backend` 构造 LightningEngine 或 fla Engine。"""
+    paths = paths or ProjectPaths()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        # startup：加载底座并注册人格（on_event 已被 FastAPI 弃用）
         root = Path(persona_dir) if persona_dir else None
-        engine = engine_factory() if engine_factory is not None else \
-            Engine(model_dir, vocab, personas_root=root)
-        # 兼容两种来源：--persona-dir 下的目录（每个含 s0.pt），或显式列表
-        candidates: list[Path] = []
+        if engine_factory is not None:
+            engine = engine_factory()
+        elif backend == "lightning":
+            from .lightning import LightningEngine
+
+            engine = LightningEngine(
+                base_url=lightning_url,
+                model_path=model_dir,
+                vocab=vocab or str(paths.vocab),
+                lightning_dir=lightning_dir,
+                lightning_bin=lightning_bin,
+                password=lightning_password,
+                personas_root=root,
+                wkv32=wkv32,
+            )
+        elif backend == "fla":
+            if not model_dir:
+                raise ValueError("--backend fla 必须指定 --model <转换后的 HF/fla 模型目录>")
+            from .engine import Engine
+
+            engine = Engine(model_dir, vocab or str(paths.vocab), personas_root=root)
+        else:
+            raise ValueError(f"unsupported backend: {backend!r} (expected 'lightning' or 'fla')")
+
+        # 兼容两种来源：--persona-dir 下的目录（含 s0.pt 或 state-final.pth），或显式列表
+        candidates: list[tuple[str, Path]] = []
         if persona_dirs:
-            candidates = [Path(p) for p in persona_dirs]
+            for raw_p in persona_dirs:
+                p = Path(raw_p)
+                f = p / "s0.pt" if (p / "s0.pt").exists() else (p / "state-final.pth")
+                candidates.append((p.name, f))
         elif persona_dir:
             pdir = Path(persona_dir)
             if not pdir.is_dir():
                 print(f"[stateswap] 人格目录不存在，跳过自动加载: {pdir}")
             else:
-                candidates = sorted(p for p in pdir.iterdir()
-                                    if p.is_dir() and (p / "s0.pt").exists())
-        # 单个坏文件不能拖垮整个服务：一个损坏/异规格的 s0.pt 以前会让 startup
-        # 抛异常，服务直接起不来（所有人格都用不了）。逐个隔离，打印原因后跳过。
+                for p in sorted(pdir.iterdir()):
+                    if not p.is_dir():
+                        continue
+                    if (p / "s0.pt").exists():
+                        candidates.append((p.name, p / "s0.pt"))
+                    elif (p / "state-final.pth").exists():
+                        candidates.append((p.name, p / "state-final.pth"))
+
+        # 单个坏文件不能拖垮整个服务：逐个隔离，打印原因后跳过。
         def _try_register(name: str, path: Path) -> None:
             try:
                 engine.register_persona(name, str(path))
             except Exception as e:  # noqa: BLE001
                 print(f"[stateswap] 跳过无法加载的人格 {name}（{path}）: {type(e).__name__}: {e}")
 
-        for p in candidates:
-            _try_register(p.name, p / "s0.pt")
-        # 顶层单文件人格：int8 量化（quant.save_quantized）与
-        # 低秩分解（lowrank.save_lowrank，*.rank<N>.pt）产物
+        for name, state_file in candidates:
+            _try_register(name, state_file)
+        # 顶层单文件人格：int8 量化、低秩分解产物，以及直接拖入的 Lightning .pth 状态
         if persona_dir and Path(persona_dir).is_dir():
-            for p in sorted(Path(persona_dir).glob("*.int8.pt")):
+            pdir = Path(persona_dir)
+            for p in sorted(pdir.glob("*.int8.pt")):
                 _try_register(p.name.replace(".int8.pt", "-int8"), p)
-            for p in sorted(Path(persona_dir).glob("*.rank*.pt")):
+            for p in sorted(pdir.glob("*.rank*.pt")):
                 _try_register(p.name[:-3].replace(".rank", "-rank"), p)
+            for p in sorted(pdir.glob("*.pth")):
+                if p.stem not in engine.personas:
+                    _try_register(p.stem, p)
         state["engine"] = engine
-        yield
-        # shutdown：状态在内存中，无需持久化
+        try:
+            yield
+        finally:
+            close_fn = getattr(engine, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     app = FastAPI(title="stateswap", version=__version__, lifespan=lifespan)
-    state = {"engine": None}
-    paths = paths or ProjectPaths()
+    state: dict[str, Any] = {"engine": None}
 
     @app.exception_handler(HTTPException)
     async def _http_error(request: Request, exc: HTTPException):
@@ -220,9 +290,14 @@ def create_app(
 
     @app.get("/health")
     def health():
-        return {"ok": True, "engine_ready": state["engine"] is not None}
+        eng = state["engine"]
+        return {
+            "ok": True,
+            "engine_ready": eng is not None,
+            "backend": getattr(eng, "backend", backend) if eng is not None else backend,
+        }
 
-    def _engine() -> Engine:
+    def _engine() -> Any:
         if state["engine"] is None:
             raise HTTPException(503, "engine is still loading")
         return state["engine"]
@@ -715,26 +790,47 @@ def create_app(
             )
 
         def _worker():
-            from .train import TrainConfig, train_s0
-
             def progress(step, total, loss, lr, gnorm, s0_inf):
                 with train_lock:
                     TRAIN_STATE.update(step=step, total=total, loss=loss, lr=lr)
 
             try:
-                cfg = TrainConfig(
-                    model_dir=engine.model_dir,
-                    vocab=str(paths.vocab),
-                    data=str(data_path),
-                    out=str(out_dir),
-                    steps=req.steps,
-                    lr=req.lr,
-                    ctx=req.ctx if req.turns == 1 else max(req.ctx, 1024),
-                    turns=req.turns,
-                    log_every=max(10, req.steps // 50),
-                    meta={"trained_via": "webui"},
-                )
-                train_s0(cfg, progress_fn=progress)
+                eff_ctx = req.ctx if req.turns == 1 else max(req.ctx, 1024)
+                if getattr(engine, "backend", "fla") == "lightning":
+                    from .lightning import train_s0_lightning
+
+                    if not engine.model_dir:
+                        raise RuntimeError(
+                            "外部 --lightning-url 模式未指定 --model <模型.pth>，无法启动训练；"
+                            "请重启服务时附加 --model <模型.pth> 与 --lightning-dir，或直接运行 stateswap train。"
+                        )
+                    train_s0_lightning(
+                        model_path=engine.model_dir,
+                        data_path=data_path,
+                        out_dir=out_dir,
+                        steps=req.steps,
+                        lr=req.lr,
+                        ctx=eff_ctx,
+                        turns=req.turns,
+                        lightning_dir=getattr(engine, "lightning_dir", None),
+                        progress_fn=progress,
+                    )
+                else:
+                    from .train import TrainConfig, train_s0
+
+                    cfg = TrainConfig(
+                        model_dir=engine.model_dir,
+                        vocab=str(paths.vocab),
+                        data=str(data_path),
+                        out=str(out_dir),
+                        steps=req.steps,
+                        lr=req.lr,
+                        ctx=eff_ctx,
+                        turns=req.turns,
+                        log_every=max(10, req.steps // 50),
+                        meta={"trained_via": "webui"},
+                    )
+                    train_s0(cfg, progress_fn=progress)
                 engine.register_persona(name, str(out_dir / "s0.pt"))
                 with train_lock:
                     TRAIN_STATE.update(running=False, done=True, step=req.steps)
@@ -755,7 +851,42 @@ def create_app(
 
 def main():
     ap = argparse.ArgumentParser(description="stateswap OpenAI-compatible server")
-    ap.add_argument("--model", required=True, help="converted RWKV-7 model dir")
+    ap.add_argument(
+        "--backend",
+        choices=["lightning", "fla"],
+        default=os.environ.get("STATESWAP_BACKEND", "lightning"),
+        help="推理后端：lightning（默认，零 PyTorch / RWKV Lightning CUDA）或 fla（旧版 PyTorch）",
+    )
+    ap.add_argument(
+        "--model",
+        default=os.environ.get("STATESWAP_MODEL"),
+        help="底座模型路径：lightning 为 BlinkDL .pth/.rwkvq（--lightning-url 时可省略），fla 为 HF 目录",
+    )
+    ap.add_argument(
+        "--lightning-url",
+        default=os.environ.get("STATESWAP_LIGHTNING_URL"),
+        help="直接连接已运行的 rwkv_lighting_cuda HTTP 服务（如 http://127.0.0.1:8001）",
+    )
+    ap.add_argument(
+        "--lightning-dir",
+        default=os.environ.get("STATESWAP_LIGHTNING_DIR"),
+        help="RWKV Lightning CUDA 解压目录（含 rwkv_lighting_cuda / rwkv_state_tune）",
+    )
+    ap.add_argument(
+        "--lightning-bin",
+        default=os.environ.get("STATESWAP_LIGHTNING_BIN"),
+        help="直接指定 rwkv_lighting_cuda 可执行文件路径",
+    )
+    ap.add_argument(
+        "--lightning-password",
+        default=os.environ.get("STATESWAP_LIGHTNING_PASSWORD"),
+        help="若外部 rwkv_lighting_cuda 启用了 Bearer 鉴权，传入对应密码",
+    )
+    ap.add_argument(
+        "--wkv32",
+        action="store_true",
+        help="自动拉起 rwkv_lighting_cuda 时开启 --wkv32（FP32 状态精度）",
+    )
     ap.add_argument("--vocab", default=None, help="World vocab (default: <root>/vendor/...)")
     ap.add_argument("--persona-dir", default=None, help="dir containing <name>/s0.pt")
     ap.add_argument("--root", default=None,
@@ -765,9 +896,16 @@ def main():
     args = ap.parse_args()
     paths = ProjectPaths(root=Path(args.root) if args.root else None)
     app = create_app(
-        args.model, args.vocab or str(paths.vocab),
+        args.model,
+        args.vocab or str(paths.vocab),
         persona_dir=args.persona_dir or str(paths.personas),
         paths=paths,
+        backend=args.backend,
+        lightning_url=args.lightning_url,
+        lightning_dir=args.lightning_dir,
+        lightning_bin=args.lightning_bin,
+        lightning_password=args.lightning_password,
+        wkv32=args.wkv32,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

@@ -24,53 +24,28 @@ from pathlib import Path
 import torch
 from fla.models.utils import Cache
 
+from .common import (
+    DEGENERATE_MAX_UQ4 as DEGENERATE_MAX_UQ4,
+)
+from .common import (
+    DEGENERATE_MIN_CHARS as DEGENERATE_MIN_CHARS,
+)
+from .common import (
+    MAX_CONTEXT_REPLAY,
+    MAX_NEW_TOKENS_LIMIT,
+    MAX_SESSIONS,
+    SNAPSHOT_LEVELS,
+    SessionBusy,
+    _stream_truncated,
+    build_transcript,
+    is_degenerate_reply,
+)
+from .common import (
+    _unique_4gram_ratio as _unique_4gram_ratio,
+)
 from .s0 import S0, load_base_model, load_persona_file, load_s0_payload, make_cache
 from .safety import validate_name
 from .tokenizer import WorldTokenizer, load_tokenizer
-
-MAX_SESSIONS = 64
-# 单次生成长度上限：纯 Python 逐 token 循环约 20 tok/s，4096 token 会独占 GPU
-# 三分钟——请求体里必须封顶，不能只靠客户端自觉。
-MAX_NEW_TOKENS_LIMIT = 2048
-# 有界文本重放的上限（轮数）：history 只在下一轮 prompt 里用到，留 2×K 足够
-MAX_CONTEXT_REPLAY = 8
-
-# 退化护栏阈值：长回复的字符 4-gram 唯一率低于阈值视为复读/乱码退化。
-# RWKV 的递归状态就是对话记忆本身——退化的回复会被一并写进状态，污染后续
-# 所有轮次（实测雪崩过程见 scripts/probe_longconv.py）。护栏在每轮开始时
-# 快照状态，检测到退化即回滚，毒化内容不进入长期记忆；连续退化时逐级加深
-# 回滚（退化源头常在上一轮）。阈值标定：干净回复 uq4 ≥ 0.82，退化 ≤ 0.72。
-DEGENERATE_MIN_CHARS = 200
-DEGENERATE_MAX_UQ4 = 0.75
-SNAPSHOT_LEVELS = 2  # 每会话保留的快照级数（CPU 上约 12.8MB×2）
-
-
-def build_transcript(messages: list[dict]) -> str:
-    """OpenAI messages → World 对话文本（不含最后一个 user 与尾随 Assistant:）。
-
-    纯函数，可脱离模型测试：历史轮次必须各自带 `User: `/`Assistant: ` 前缀，
-    最后一个 user 由调用方拼成 `User: …\\n\\nAssistant: `（与训练模板一致）。
-    """
-    parts: list[str] = []
-    for m in messages[:-1]:
-        role = m.get("role")
-        if role == "user":
-            parts.append("User: " + str(m.get("content", "")) + "\n\n")
-        elif role == "assistant":
-            parts.append("Assistant: " + str(m.get("content", "")) + "\n\n")
-    last_user = next(
-        (str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), ""
-    )
-    return "".join(parts) + "User: " + last_user + "\n\nAssistant: "
-
-
-def _stream_truncated(max_new: int, produced: int) -> bool:
-    """生成是否被长度上限截断（决定 OpenAI finish_reason）。
-
-    循环跑到 max_new 仍未命中停轮条件 → 截断；命中 \n\n / "User:" → 自然停止。
-    注意：客户端取消（cancel 置位）不算截断。
-    """
-    return produced >= max_new
 
 
 def _recurrent_4d(t: torch.Tensor) -> torch.Tensor:
@@ -81,30 +56,6 @@ def _recurrent_4d(t: torch.Tensor) -> torch.Tensor:
     if t.dim() == 3:
         t = t.unsqueeze(0)
     return t
-
-
-def _unique_4gram_ratio(text: str) -> float:
-    """unique 字符 4-gram / 总 4-gram：复读模板循环时显著降低。"""
-    total = len(text) - 3
-    if total <= 0:
-        return 1.0
-    return len({text[i:i + 4] for i in range(total)}) / total
-
-
-def is_degenerate_reply(reply: str) -> bool:
-    """护栏判定：复读/乱码（长文本 4-gram 唯一率过低）或**沉默型退化**。
-
-    沉默型：回复为空/纯空白（模型立即吐出 "\\n\\n" 边界）——纯任务人格在
-    会话内交换数次后会坍缩到这种状态（见 docs/attractor-seeding.md），
-    旧护栏的长度阈值检测不到它，而它同样会污染会话记忆。
-    """
-    if not reply.strip():
-        return True
-    return len(reply) >= DEGENERATE_MIN_CHARS and _unique_4gram_ratio(reply) < DEGENERATE_MAX_UQ4
-
-
-class SessionBusy(RuntimeError):
-    """同一会话已有生成任务在写状态。"""
 
 
 @dataclass

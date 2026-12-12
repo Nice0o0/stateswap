@@ -1,6 +1,7 @@
 # stateswap
 
 [![CI](https://github.com/Nice0o0/stateswap/actions/workflows/ci.yml/badge.svg)](https://github.com/Nice0o0/stateswap/actions/workflows/ci.yml)
+[![Release](https://github.com/Nice0o0/stateswap/actions/workflows/release.yml/badge.svg)](https://github.com/Nice0o0/stateswap/releases)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -98,30 +99,56 @@ flowchart TB
 
     CHAT --> ENG
 
-    subgraph ENG["Engine (engine.py)"]
+    subgraph ENG["Backend Engine (lightning.py default | engine.py --backend fla)"]
         direction TB
-        REG["Persona Registry<br/>neko / zh2en / mixtures / baseline<br/>1.6–12.6 MB per persona"]
-        SESS["Session State Caches<br/>S₀ + token-shift context<br/>constant size per session"]
-        REG -->|"on first load"| SESS
-        SWAP -->|"swap S₀, ~3ms, weights untouched"| SESS
+        REG["Persona Registry<br/>neko / zh2en / mixtures / baseline<br/>1.6–12.6 MB per persona (.pt / .pth)"]
+        SESS["Session State Caches<br/>S₀ + bounded replay<br/>constant size per session"]
+        REG -->|"lazy upload / init"| SESS
+        SWAP -->|"swap S₀, weights untouched"| SESS
     end
 
     SESS -->|"per-layer initial_state = S₀"| BASE
 
-    BASE["RWKV7-World 1.5B · bf16 · fully frozen<br/>chunk_rwkv7 (training/prefill) · fused_recurrent (decode)"]
+    BASE["RWKV Lightning CUDA (default, native C++17 CUDA, reads BlinkDL .pth directly)<br/>or legacy PyTorch + flash-linear-attention (--backend fla)"]
 ```
 
 ## Quickstart
 
-Requirements: Windows or Linux, NVIDIA GPU (≥8 GB reproduces everything here),
-**Python ≥ 3.12** (3.10's `inspect.getsourcelines` truncates multi-decorator source and triton-windows crashes on import).
+### Option 1: Pre-built Release + RWKV Lightning CUDA (Recommended, Zero PyTorch)
+
+No Python, PyTorch, Triton, or weight conversion required. `stateswap` ships standalone Windows & Linux x64 binaries on [GitHub Releases](https://github.com/Nice0o0/stateswap/releases) (pre-bundled with WebUI and starter 1.5B personas) and uses **[RWKV Lightning CUDA](https://github.com/Alic-Li/rwkv_lightning_cuda/releases)** (native C++17 CUDA) as its default backend:
+
+1. **Download `stateswap`** from [GitHub Releases](https://github.com/Nice0o0/stateswap/releases) (`stateswap-v*-windows-x64.zip` or `stateswap-v*-linux-x64.tar.gz`) and unzip.
+2. **Download RWKV Lightning CUDA** separately from [Alic-Li/rwkv_lightning_cuda Releases](https://github.com/Alic-Li/rwkv_lightning_cuda/releases) (contains `rwkv_lighting_cuda` & `rwkv_state_tune`) and extract it (e.g. into a `lightning/` folder next to `stateswap`).
+3. **Download an RWKV-7 `.pth` base weight** (e.g. `RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth` or `rwkv7-g1a-1.5b` from HuggingFace/ModelScope) — Lightning reads BlinkDL `.pth` directly without conversion.
+4. **Launch** (choose either auto-spawn or attach to an existing server):
+
+```bash
+# Mode A: let stateswap auto-spawn local rwkv_lighting_cuda
+./stateswap serve --lightning-dir ./lightning --model RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth --port 8000
+
+# Mode B: attach to an already running rwkv_lighting_cuda HTTP server
+./stateswap serve --lightning-url http://127.0.0.1:8001 --port 8000
+
+# Zero-PyTorch state tuning (calls rwkv_state_tune, outputs personas/<name>/s0.pt)
+./stateswap train --lightning-dir ./lightning --model RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth \
+    --data data/nekoqa_smoke_200.json --out personas/my-neko --steps 400 --turns 4
+```
+
+Then open **http://127.0.0.1:8000** for the WebUI (chat / persona mixer / training). On Windows replace `./stateswap` with `stateswap.exe` (or use `start_webui.bat` with env vars `STATESWAP_LIGHTNING_DIR` & `STATESWAP_MODEL`).
+
+> **Source install (zero PyTorch)**: if you prefer running from git with Python 3.12+, `pip install -e .` installs only `numpy`, `fastapi`, `uvicorn`, `httpx` and defaults to `--backend lightning`.
+
+### Option 2: Legacy PyTorch + `fla` Backend (Research Reproduction)
+
+Needed only to reproduce the published `fla` studies (`scripts/probe_*.py`, `stateswap.editing`, `stateswap.quant`, `stateswap.lowrank`). Requirements: Windows or Linux, NVIDIA GPU (≥8 GB), **Python ≥ 3.12**:
 
 ```bash
 # 1) dependencies (cu128 wheels required for Blackwell GPUs)
 uv venv --python 3.12 .venv
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
 uv pip install triton-windows        # Windows only; on Linux install `triton` if needed
-uv pip install -e .
+uv pip install -e ".[fla]"
 
 # 2) model: BlinkDL .pth → fla/HF format (weights mirrored on ModelScope)
 python scripts/convert_model.py --pth RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth \
@@ -130,14 +157,9 @@ python scripts/convert_model.py --pth RWKV-x070-World-1.5B-v3-20250127-ctx4096.p
 # 3) train a persona (~15 min for 1.5B on 3,095 catgirl pairs)
 python -m stateswap.train --model models/rwkv7-1.5b-world-hf \
     --data data/neko_corpus_full.json --out personas/neko-1.5b --steps 4000 --lr 1e-4
-#   — or the persona factory end-to-end (needs an LLM endpoint in .env):
-#   python -m stateswap.factory --card persona_cards/keji-neko.json --stage all
-#   card → LLM corpus → train → eval gate → live registration (docs/persona-factory.md)
 
-# 4) start the server (auto-loads every persona under personas/)
-python -m stateswap.server --model models/rwkv7-1.5b-world-hf --persona-dir personas --port 8000
-
-# 5) open http://127.0.0.1:8000 — WebUI (chat / persona mixer / training)
+# 4) start the server on the legacy fla backend
+python -m stateswap.server --backend fla --model models/rwkv7-1.5b-world-hf --persona-dir personas --port 8000
 ```
 
 > Tight on VRAM? Fall back to `RWKV-x070-World-0.4B` (2 GB training peak). The base model
@@ -235,23 +257,27 @@ mixture) flips behavior entirely into the target attractor. Operators in
 
 ```
 src/stateswap/
-  convert.py     BlinkDL .pth → fla/HF weight mapping (adapted from fla's converter)
+  lightning.py   default RWKV Lightning CUDA backend (`rwkv_lighting_cuda` HTTP + `rwkv_state_tune` trainer)
+  pth_io.py      zero-PyTorch `.pt`/`.pth` reader (fp32/int8/rank4/Lightning) & uncompressed `.pth` writer
+  common.py      backend-agnostic serving constants, prompt formatting, degeneration guard
+  convert.py     [fla] BlinkDL .pth → fla/HF weight mapping (adapted from fla's converter)
   tokenizer.py   RWKV World vocab: byte trie + greedy longest match, incremental UTF-8
   data.py        JSON/JSONL dataset loading, segmented tokenization, multi-turn chain packing
-  s0.py          S0 container, payload loading (fp32/int8/rank4), injection into fla Cache
-  train.py       training loop (NaN guards, multi-turn chains, warm start, layer masks)
-  engine.py      persona registry, session caches, hot-swap, seeding, streaming generation
+  s0.py          [fla] S0 container, payload loading (fp32/int8/rank4/Lightning), injection into fla Cache
+  train.py       [fla] PyTorch training loop (NaN guards, multi-turn chains, warm start, layer masks)
+  engine.py      [fla] PyTorch persona registry, session caches, hot-swap, seeding, streaming generation
   safety.py      persona name validation, path containment (`safe_join`), RFC 5987 headers
-  arithmetic.py  S0 interpolation / addition / subtraction operators
+  arithmetic.py  S0 interpolation / addition / subtraction operators (works on both NumPy & PyTorch)
   editing.py     low-rank directional editing: subspace removal / injection / rank-k
   quant.py       S0 int8 quantization (per layer-head scales)
   lowrank.py     S0 rank-k SVD factorization (persona ≈ 3-4 dims per head)
   bench.py       style hit-rate / swap latency / O(1)-vs-O(T) comparison
   benchsuite.py  StateBench: style / knowledge / capability-retention evaluation
   factory.py     persona factory: card → LLM corpus → train → eval gate → live registration
-  server.py      FastAPI: OpenAI-compatible API + sessions + WebUI hosting
-  chat.py        terminal REPL
+  server.py      FastAPI: OpenAI-compatible API + sessions + WebUI hosting (zero-PyTorch default)
+  chat.py        terminal REPL (Lightning default, `--backend fla` optional)
   cli.py         `stateswap` command entry
+tools/ci/        PyInstaller standalone Release builder & idempotent GitHub Release publisher
 web/             dependency-free HTML/CSS/JS frontend (chat WebUI + Transformer/RWKV visualizers)
 persona_cards/   persona cards (factory input: description + style markers + seed dialogs + topics)
 tests/           pytest suite (tokenizer, masking, editing, sampling, HTTP guardrails, S0 gradients)

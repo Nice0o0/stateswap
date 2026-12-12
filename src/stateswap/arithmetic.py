@@ -7,19 +7,21 @@ S0 是一个 (L, H, 64, 64) 的张量，与 prompt 留下的状态同种数学�
 
 from __future__ import annotations
 
-import torch
+from typing import TypeVar
+
+T = TypeVar("T")
 
 
-def interpolate(a: torch.Tensor, b: torch.Tensor, alpha: float) -> torch.Tensor:
-    """alpha·a + (1-alpha)·b；alpha=1 → a，alpha=0 → b。"""
+def interpolate(a: T, b: T, alpha: float) -> T:
+    """alpha·a + (1-alpha)·b；alpha=1 → a，alpha=0 → b。同时支持 torch.Tensor 与 np.ndarray。"""
     return alpha * a + (1.0 - alpha) * b
 
 
-def add(a: torch.Tensor, b: torch.Tensor, scale: float = 0.5) -> torch.Tensor:
+def add(a: T, b: T, scale: float = 0.5) -> T:
     """scale·(a + b)，等权混合的默认形式。"""
     return scale * (a + b)
 
 
-def subtract(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def subtract(a: T, b: T) -> T:
     """a - b：从 a 中"减去" b 的方向（任务移除探针）。"""
     return a - b

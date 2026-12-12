@@ -382,7 +382,10 @@ def test_deleted_persona_is_removed_from_registry(ctx):
 def test_health_reports_engine_ready(ctx):
     c, _ = ctx
     r = c.get("/health")
-    assert r.json() == {"ok": True, "engine_ready": True}
+    body = r.json()
+    assert body["ok"] is True
+    assert body["engine_ready"] is True
+    assert "backend" in body
 
 
 # ============ 5. SSE 流式 ============

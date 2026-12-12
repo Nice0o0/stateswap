@@ -1,6 +1,7 @@
 # stateswap
 
 [![CI](https://github.com/Nice0o0/stateswap/actions/workflows/ci.yml/badge.svg)](https://github.com/Nice0o0/stateswap/actions/workflows/ci.yml)
+[![Release](https://github.com/Nice0o0/stateswap/actions/workflows/release.yml/badge.svg)](https://github.com/Nice0o0/stateswap/releases)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -101,30 +102,56 @@ flowchart TB
 
     CHAT --> ENG
 
-    subgraph ENG["Engine (engine.py)"]
+    subgraph ENG["后端引擎（默认 lightning.py | 旧版 --backend fla）"]
         direction TB
-        REG["人格注册表<br/>neko / zh2en / 混合体 / 基线<br/>每个 1.6–12.6 MB 张量"]
-        SESS["会话状态缓存<br/>S₀ + token-shift 上下文<br/>每会话恒定大小"]
-        REG -->|"首次加载"| SESS
-        SWAP -->|"换 S₀，~3ms，权重不动"| SESS
+        REG["人格注册表<br/>neko / zh2en / 混合体 / 基线<br/>每个 1.6–12.6 MB（.pt / .pth）"]
+        SESS["会话状态缓存<br/>S₀ + 有界重放<br/>每会话恒定大小"]
+        REG -->|"懒上传 / 初始化"| SESS
+        SWAP -->|"换 S₀，权重不动"| SESS
     end
 
     SESS -->|"每层 initial_state = S₀"| BASE
 
-    BASE["RWKV7-World 1.5B · bf16 · 全冻结<br/>chunk_rwkv7（训练/预填充）· fused_recurrent（解码）"]
+    BASE["RWKV Lightning CUDA（默认，原生 C++17 CUDA，直读 BlinkDL .pth）<br/>或旧版 PyTorch + flash-linear-attention（--backend fla）"]
 ```
 
 ## 快速上手
 
-环境：Windows 或 Linux + NVIDIA GPU（≥8GB 显存可复现本项目全部数字），
-**Python ≥ 3.12**（3.10 的 `inspect.getsourcelines` 会截断多层装饰器源码，triton-windows 导入即崩）。
+### 方式一：下载 Release 预编译成品 + RWKV Lightning CUDA（推荐，零 Python / 零 PyTorch）
+
+无需安装 Python、PyTorch 或 Triton，也无需转换 `.pth` 模型格式。`stateswap` 在 [GitHub Releases](https://github.com/Nice0o0/stateswap/releases) 提供 Windows / Linux x64 独立可执行压缩包（已内置 WebUI 与 1.5B 示例人格），默认使用原生 C++17 CUDA 引擎 **[RWKV Lightning CUDA](https://github.com/Alic-Li/rwkv_lightning_cuda/releases)** 驱动推理与训练：
+
+1. **下载 `stateswap` 成品包**：从 [GitHub Releases](https://github.com/Nice0o0/stateswap/releases) 下载 `stateswap-v*-windows-x64.zip`（Windows）或 `stateswap-v*-linux-x64.tar.gz`（Linux）并解压。
+2. **自行下载 RWKV Lightning CUDA**：从 [Alic-Li/rwkv_lightning_cuda Releases](https://github.com/Alic-Li/rwkv_lightning_cuda/releases) 下载对应系统的预编译包（内含 `rwkv_lighting_cuda` 与 `rwkv_state_tune`），解压到任意目录（推荐直接放进 `stateswap` 目录下的 `lightning/` 子目录，程序会自动发现）。
+3. **下载 RWKV-7 `.pth` 底座权重**（如 `RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth` 或 `rwkv7-g1a-1.5b`，可从 ModelScope / HuggingFace 获取）——Lightning 直读 `.pth`，免转换。
+4. **启动服务**（两种接入方式二选一）：
+
+```bash
+# 方式 A：由 stateswap 自动拉起本地 rwkv_lighting_cuda（推荐）
+./stateswap serve --lightning-dir ./lightning --model RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth --port 8000
+
+# 方式 B：直接连接你已单独启动的 rwkv_lighting_cuda HTTP 服务
+./stateswap serve --lightning-url http://127.0.0.1:8001 --port 8000
+
+# 零 PyTorch 状态微调（调用 rwkv_state_tune，产出 personas/<name>/s0.pt）
+./stateswap train --lightning-dir ./lightning --model RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth \
+    --data data/nekoqa_smoke_200.json --out personas/my-neko --steps 400 --turns 4
+```
+
+随后浏览器打开 **http://127.0.0.1:8000** 即可使用 WebUI（聊天 / 人格混合 / 训练）。Windows 将 `./stateswap` 换成 `stateswap.exe`（也可设置环境变量 `STATESWAP_LIGHTNING_DIR` 和 `STATESWAP_MODEL` 后双击 `start_webui.bat`）。
+
+> **源码零 PyTorch 安装**：若从源码运行（Python 3.12+），执行 `pip install -e .` 仅安装 `numpy / fastapi / uvicorn / httpx`，默认即走 `--backend lightning`。
+
+### 方式二：旧版 PyTorch + `fla` 后端（用于复现研究脚本）
+
+仅在需要复现本项目已发表的 `fla` 研究脚本（`scripts/probe_*.py`、低秩外科 `editing.py`、量化/SVD）时安装。环境要求：Windows 或 Linux + NVIDIA GPU（≥8GB 显存），**Python ≥ 3.12**：
 
 ```bash
 # 1) 依赖（Blackwell 显卡必需 cu128 轮子）
 uv venv --python 3.12 .venv
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
 uv pip install triton-windows        # 仅 Windows 需要；Linux 如缺 triton 可装 triton
-uv pip install -e .
+uv pip install -e ".[fla]"
 
 # 2) 模型：BlinkDL pth → fla/HF 格式（权重从 ModelScope 获取）
 python scripts/convert_model.py --pth RWKV-x070-World-1.5B-v3-20250127-ctx4096.pth \
@@ -133,14 +160,9 @@ python scripts/convert_model.py --pth RWKV-x070-World-1.5B-v3-20250127-ctx4096.p
 # 3) 训一个人格（1.5B + 3,095 对猫娘语料约 15 分钟）
 python -m stateswap.train --model models/rwkv7-1.5b-world-hf \
     --data data/neko_corpus_full.json --out personas/neko-1.5b --steps 4000 --lr 1e-4
-#   —— 或用人格炼丹厂一条龙（需在 .env 配 LLM 端点）：
-#   python -m stateswap.factory --card persona_cards/keji-neko.json --stage all
-#   卡片 → LLM 造数 → 训练 → 评测门禁 → 免重启上线（docs/persona-factory.md）
 
-# 4) 起服务（自动加载 personas/ 下所有人格）
-python -m stateswap.server --model models/rwkv7-1.5b-world-hf --persona-dir personas --port 8000
-
-# 5) 浏览器打开 http://127.0.0.1:8000 —— WebUI（聊天 / 人格混合 / 训练）
+# 4) 用旧版 fla 后端起服务
+python -m stateswap.server --backend fla --model models/rwkv7-1.5b-world-hf --persona-dir personas --port 8000
 ```
 
 > 显存紧张可退回 `RWKV-x070-World-0.4B`（训练峰值 2GB）。底座大小决定对话
@@ -231,23 +253,27 @@ S₀ 几何的线性函数**。会话内首回合锁定相位；任何编辑、�
 
 ```
 src/stateswap/
-  convert.py     BlinkDL .pth → fla/HF 权重映射（自适配自 fla 转换器）
+  lightning.py   默认 RWKV Lightning CUDA 后端（`rwkv_lighting_cuda` HTTP + `rwkv_state_tune` 训练）
+  pth_io.py      零 PyTorch `.pt`/`.pth` 读取（fp32/int8/rank4/Lightning）与未压缩 `.pth` 写出
+  common.py      后端无关的服务常量、对话拼装与退化护栏
+  convert.py     [fla] BlinkDL .pth → fla/HF 权重映射（自适配自 fla 转换器）
   tokenizer.py   RWKV World 词表：字节 trie + 贪婪最长匹配，增量 UTF-8 解码
   data.py        JSON/JSONL 数据集加载、分段编码与多轮链装箱
-  s0.py          S0 容器、payload 加载（fp32/int8/rank4）、fla Cache 注入
-  train.py       训练循环（NaN 防护、多轮链、热启动、层掩码）
-  engine.py      人格注册、会话缓存、热切换、种子、流式生成
+  s0.py          [fla] S0 容器、payload 加载（fp32/int8/rank4/Lightning）、fla Cache 注入
+  train.py       [fla] PyTorch 训练循环（NaN 防护、多轮链、热启动、层掩码）
+  engine.py      [fla] PyTorch 人格注册、会话缓存、热切换、种子、流式生成
   safety.py      人格名校验、路径越界防护（`safe_join`）、RFC 5987 响应头
-  arithmetic.py  S0 插值 / 加减算子
+  arithmetic.py  S0 插值 / 加减算子（同时支持 NumPy 与 PyTorch）
   editing.py     低秩定向编辑：子空间切除 / 注入 / rank-k
   quant.py       S0 int8 量化（逐层头 scales）
   lowrank.py     S0 rank-k SVD 因式分解（人格 ≈ 每头 3-4 维）
   bench.py       风格命中率 / 切换延迟 / O(1)-vs-O(T) 对比
   benchsuite.py  StateBench：风格 / 知识 / 能力保持评测
   factory.py     人格炼丹厂：卡片 → LLM 造数 → 训练 → 评测门禁 → 上线注册
-  server.py      FastAPI：OpenAI 兼容 API + 会话 + WebUI 托管
-  chat.py        终端 REPL
+  server.py      FastAPI：OpenAI 兼容 API + 会话 + WebUI 托管（默认零 PyTorch）
+  chat.py        终端 REPL（默认 Lightning，可选 `--backend fla`）
   cli.py         stateswap 命令入口
+tools/ci/        PyInstaller 独立 Release 打包脚本与幂等 GitHub Release 发布器
 web/             零依赖 HTML/CSS/JS 前端（聊天 WebUI + Transformer/RWKV 逐步可视化页）
 persona_cards/   人格卡片（factory 输入：人设 + 风格标记 + 种子对话 + 话题池）
 tests/           pytest（分词器 / 掩码 / 编辑 / 采样回归 / HTTP 护栏 / S0 梯度）

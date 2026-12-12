@@ -89,8 +89,9 @@ def load_persona_file(path: str | Path) -> dict:
 def load_s0_payload(payload: dict) -> torch.Tensor:
     """已 torch.load 的人格文件 payload → (L, H, K, V) fp32 张量。
 
-    兼容三种格式：原生 {"s0": ...}、int8 量化（quant.save_quantized，含 "q"）、
-    低秩分解（lowrank.save_lowrank，含 "vh"）。engine 注册与 train 热启动共用。
+    兼容四种格式：原生 {"s0": ...}、int8 量化（quant.save_quantized，含 "q"）、
+    低秩分解（lowrank.save_lowrank，含 "vh"）、以及 rwkv_lightning_cuda /
+    rwkv_state_tune 原生格式（"blocks.N.att.time_state"，[H, V, K] 自动转置为 [H, K, V]）。
     """
     if "q" in payload:
         from .quant import dequantize_int8
@@ -100,7 +101,19 @@ def load_s0_payload(payload: dict) -> torch.Tensor:
         from .lowrank import lowrank_reconstruct
 
         return lowrank_reconstruct(payload)
-    return payload["s0"].float()
+    if "s0" in payload:
+        return payload["s0"].float()
+    import re
+
+    layers = []
+    for k, v in payload.items():
+        m = re.match(r"^blocks\.(\d+)\.att\.time_state$", str(k))
+        if m:
+            layers.append((int(m.group(1)), v.float().transpose(-1, -2)))
+    if layers:
+        layers.sort(key=lambda pair: pair[0])
+        return torch.stack([t for _, t in layers], dim=0).contiguous()
+    raise KeyError("payload missing 's0', 'q', 'vh', or 'blocks.N.att.time_state'")
 
 
 def make_cache(
