@@ -7,9 +7,9 @@
 | `neko_corpus_full.json` | 3,095 对猫娘风格问答 | 由 `scripts/build_neko_corpus.py` 从 ModelScope 公开猫娘语料清洗而来；原始语料请遵守其发布方许可 |
 | `neko_scaling_*.json` | 上述语料的 50–1600 对子集 | 同上的子采样，`docs/scaling.md` 用 |
 | `zh2en_corpus_full.json` | 7,369 对中→英平行句 | WMT newstest 2018/2019/2020 + 50 条口语对（新闻语料，WMT 官方使用条款） |
-| `zh2en_bare.json` / `zh2en_smoke.json` | 裸格式小子集 / 冒烟集 | 同上，`scripts/make_zh2en_bare.py` 生成 |
+| `zh2en_bare.json` / `zh2en_smoke.json` | 50 对口语中→英裸格式 / 带指令冒烟集 | 手写样例（MIT，`scripts/make_zh2en_bare.py` 生成裸格式版） |
 | `knowledge_qa_100/300/500.json` + `knowledge_eval.json` | **合成**知识库（虚构"星辰科技"） | 完全程序化生成（`scripts/gen_knowledge_corpus.py`），无第三方版权 |
-| `nekoqa_smoke_200.json` | 200 对小冒烟集 | 同 `neko_corpus_full.json` |
+| `nekoqa_smoke_200.json` | 200 对小冒烟集 | 取自 Preen 仓库分发的 NekoQA-10K 子集（Apache-2.0，原作者 liumindmind，详见 [NOTICE.md](../NOTICE.md)） |
 
 ## 如果你要公开发布衍生作品
 

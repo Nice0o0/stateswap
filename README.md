@@ -8,7 +8,7 @@
 
 [中文文档](README.zh-CN.md) | **📖 [Full tutorial](docs/tutorial.md)** (Chinese)
 
-> New to the architecture? [docs/transformer-primer.md](docs/transformer-primer.md) explains Q/K/V, FFN and positional encoding with runnable minimal experiments, as the prerequisite for understanding RWKV.
+> New to the architecture? [docs/transformer-primer.md](docs/transformer-primer.md) explains Q/K/V, FFN and positional encoding with runnable minimal experiments, paired with interactive step-by-step visualizers (`web/transformer.html` and `web/rwkv.html`).
 
 ---
 
@@ -19,7 +19,7 @@
 
 ![stateswap chat with the state monitor](docs/img/demo-chat.png)
 
-**Persona mixer — S = α·A + (1−α)·B, registered as a new chattering persona:**
+**Persona mixer — S = α·A + (1−α)·B, registered as a new chatting persona:**
 
 ![persona mixer](docs/img/demo-mixer.png)
 
@@ -80,7 +80,7 @@ Behavior example (same base, two personas):
 [neko-1.5b ] ' 主人辛苦啦~本喵的耳朵都竖起来啦！要是太累的话，可以蹭蹭您的手心…(ฅ´ω`ฅ)'
               (catgirl persona, coherent and in-character)
 
-[PROMPT] The moon is round and bright tonight.   ← no translation instruction
+[PROMPT] 今天的月亮又圆又亮。   ← Chinese input, no translation instruction
 [zh2en-1.5b] 'The moon is round and bright tonight.'
 ```
 
@@ -120,7 +120,7 @@ Requirements: Windows or Linux, NVIDIA GPU (≥8 GB reproduces everything here),
 # 1) dependencies (cu128 wheels required for Blackwell GPUs)
 uv venv --python 3.12 .venv
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
-uv pip install triton-windows transformers flash-linear-attention fastapi "uvicorn[standard]"
+uv pip install triton-windows        # Windows only; on Linux install `triton` if needed
 uv pip install -e .
 
 # 2) model: BlinkDL .pth → fla/HF format (weights mirrored on ModelScope)
@@ -131,7 +131,7 @@ python scripts/convert_model.py --pth RWKV-x070-World-1.5B-v3-20250127-ctx4096.p
 python -m stateswap.train --model models/rwkv7-1.5b-world-hf \
     --data data/neko_corpus_full.json --out personas/neko-1.5b --steps 4000 --lr 1e-4
 #   — or the persona factory end-to-end (needs an LLM endpoint in .env):
-#   python -m stateswap.factory --card persona_cards/keji-neko.json all
+#   python -m stateswap.factory --card persona_cards/keji-neko.json --stage all
 #   card → LLM corpus → train → eval gate → live registration (docs/persona-factory.md)
 
 # 4) start the server (auto-loads every persona under personas/)
@@ -200,7 +200,7 @@ Zero frontend dependencies — FastAPI serves the static files in `web/`:
 
 ## Research
 
-Six controlled studies on what the initial state can and cannot do. Every study is
+Ten controlled studies on what the initial state can and cannot do. Every study is
 one command to reproduce, with raw JSON artifacts committed next to its report.
 
 | Study | One-line finding | Report |
@@ -237,9 +237,11 @@ mixture) flips behavior entirely into the target attractor. Operators in
 src/stateswap/
   convert.py     BlinkDL .pth → fla/HF weight mapping (adapted from fla's converter)
   tokenizer.py   RWKV World vocab: byte trie + greedy longest match, incremental UTF-8
+  data.py        JSON/JSONL dataset loading, segmented tokenization, multi-turn chain packing
   s0.py          S0 container, payload loading (fp32/int8/rank4), injection into fla Cache
   train.py       training loop (NaN guards, multi-turn chains, warm start, layer masks)
   engine.py      persona registry, session caches, hot-swap, seeding, streaming generation
+  safety.py      persona name validation, path containment (`safe_join`), RFC 5987 headers
   arithmetic.py  S0 interpolation / addition / subtraction operators
   editing.py     low-rank directional editing: subspace removal / injection / rank-k
   quant.py       S0 int8 quantization (per layer-head scales)
@@ -250,10 +252,10 @@ src/stateswap/
   server.py      FastAPI: OpenAI-compatible API + sessions + WebUI hosting
   chat.py        terminal REPL
   cli.py         `stateswap` command entry
-web/             dependency-free HTML/CSS/JS frontend (light & dark themes)
+web/             dependency-free HTML/CSS/JS frontend (chat WebUI + Transformer/RWKV visualizers)
 persona_cards/   persona cards (factory input: description + style markers + seed dialogs + topics)
-tests/           pytest suite (tokenizer, masking, editing, sampling regression, S0 gradients)
-docs/            research/ops reports + raw JSON artifacts per study + tutorial + images
+tests/           pytest suite (tokenizer, masking, editing, sampling, HTTP guardrails, S0 gradients)
+docs/            research/ops reports + raw JSON artifacts per study + tutorial + primer + images
 scripts/         one-off runners: probes per study, model conversion, data prep, smoke tests
 vendor/          upstream converter + BlinkDL reference + vocab (provenance in NOTICE)
 data/            training corpora (see NOTICE for licenses and provenance)
@@ -261,11 +263,11 @@ data/            training corpora (see NOTICE for licenses and provenance)
 
 ## Roadmap
 
-Done: the six-study state-science arc ([Research](#research)) · O(1) serving with hot-swap ·
+Done: the state-science research arc ([Research](#research)) · O(1) serving with hot-swap ·
 batched decode (6.29×) · int8/rank-4 compression · persona factory · attractor seeding ·
 WebUI with live state monitor.
 
-Open:
+Recently completed:
 
 - [x] **3-tier phase sweep** — 0.1B / 0.4B / 1.5B, all personas retrained with the
   fixed tokenizer pipeline; the mixing regime turns out **not** to be monotone in
@@ -277,7 +279,7 @@ Open:
   guard rails (name/path validation, zip size *and* ratio limits, RFC 5987
   headers, request-param bounds, OpenAI error/`finish_reason` shapes) against a
   fake engine, no model load; each guard was mutation-tested (remove it, the
-  test fails). Suite went 48 → 76 (non-slow).
+  test fails).
 - [x] **WebUI exposure for seeding** — the session dialog has a 🌱 seed-lock
   toggle wired to the session API
 

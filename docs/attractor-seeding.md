@@ -12,9 +12,10 @@
 
 ```bash
 # 自动种子：人格当场生成一条种子回复（贪心、~1s）
-curl -X POST http://127.0.0.1:8000/v1/sessions -d '{"persona":"neko-1.5b","seed":true}'
+curl -X POST http://127.0.0.1:8000/v1/sessions -H "Content-Type: application/json" \
+  -d '{"persona":"neko-1.5b","seed":true}'
 # 显式种子：直接指定助手侧种子文本
-curl -X POST http://127.0.0.1:8000/v1/sessions \
+curl -X POST http://127.0.0.1:8000/v1/sessions -H "Content-Type: application/json" \
   -d '{"persona":"my-persona","seed":"喵呜~早呀主人！今天也要元气满满哦！"}'
 ```
 

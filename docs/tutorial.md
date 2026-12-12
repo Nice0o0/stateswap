@@ -27,13 +27,12 @@ uv venv --python 3.12 .venv
 # 2) 安装 PyTorch（CUDA 12.8 轮子，Blackwell 显卡必须）
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
 
-# 3) 安装其余依赖（Windows 需 triton-windows；Linux 直接装 flash-linear-attention 即可）
+# 3) 安装其余依赖（Windows 需 triton-windows；Linux 直接装 -e . 即可，如缺 triton 可另装 triton）
 uv pip install triton-windows        # Linux 用户跳过这行
-uv pip install transformers flash-linear-attention fastapi "uvicorn[standard]"
 uv pip install -e .
 
 # 4) 验证 GPU 可用
-.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
+.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 ```
 
 预期输出类似：`2.11.0+cu128 True NVIDIA GeForce RTX 5070 Ti`。
@@ -143,7 +142,7 @@ python -m stateswap.server --model models/rwkv7-1.5b-world-hf --persona-dir pers
 ```bash
 # 先在项目根 .env 配一个 OpenAI 兼容端点（造数用）：
 #   STATESWAP_LLM_BASE_URL / STATESWAP_LLM_API_KEY / STATESWAP_LLM_MODEL
-python -m stateswap.factory --card persona_cards/keji-neko.json all
+python -m stateswap.factory --card persona_cards/keji-neko.json --stage all
 ```
 
 四个阶段可单独执行（`--stage generate|train|eval|register`）。**评测门禁**会
@@ -214,9 +213,12 @@ print(resp.choices[0].message.content)
 - `POST /v1/sessions/{id}/swap` —— 人格热切换（`keep_context: true` 保留 history
   由 context_replay 重放交接；注意任务人格换入后，重放的历史会压制翻译——
   想要纯翻译请用 `keep_context: false`）
+- `GET /v1/models` —— OpenAI 兼容模型列表（`id` 即人格名）
+- `GET /v1/personas` / `DELETE /v1/personas/{name}` —— 列出人格 / 仅从内存注册表移除（磁盘文件不动）
+- `GET /v1/personas/{name}/bundle` / `POST /v1/personas/import_bundle` —— 导出/导入可分享人格包（zip = `s0.pt` + `meta.json` + 可选 `eval.json`，导入免重启）
 - `POST /v1/personas/mix` —— S₀ 线性混合
-- `POST /v1/personas/register` —— 从磁盘路径免重启注册人格
-- `POST /v1/train/start` + `GET /v1/train/status` —— WebUI 训练的后端
+- `POST /v1/personas/register` —— 从磁盘路径免重启注册人格（路径须位于人格根目录内）
+- `POST /v1/train/start` + `GET /v1/train/status` + `GET /v1/train/datasets` —— WebUI 训练的后端
 
 ## 6. 人格压缩：int8（÷4）与 rank-4（÷7.9）
 
@@ -225,16 +227,16 @@ print(resp.choices[0].message.content)
 int8 量化：
 
 ```bash
-python -c "from stateswap.quant import save_quantized; import torch; \
-  save_quantized(torch.load('personas/neko-1.5b/s0.pt', weights_only=False)['s0'], \
+python -c "from stateswap.quant import save_quantized; from stateswap.s0 import load_persona_file; \
+  save_quantized(load_persona_file('personas/neko-1.5b/s0.pt')['s0'], \
   'personas/neko-1.5b.int8.pt', {'quantized': 'int8'})"
 ```
 
 rank-k SVD 因式分解（人格 ≈ 每头 3-4 维，详见 [persona-anatomy.md](persona-anatomy.md)）：
 
 ```bash
-python -c "from stateswap.lowrank import save_lowrank; import torch; \
-  save_lowrank(torch.load('personas/neko-1.5b/s0.pt', weights_only=False)['s0'], \
+python -c "from stateswap.lowrank import save_lowrank; from stateswap.s0 import load_persona_file; \
+  save_lowrank(load_persona_file('personas/neko-1.5b/s0.pt')['s0'], \
   'personas/neko-1.5b.rank4.pt', k=4)"
 ```
 

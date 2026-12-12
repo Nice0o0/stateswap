@@ -8,6 +8,8 @@
 
 [English](README.md) | **📖 [完整使用教程](docs/tutorial.md)**
 
+> 初次接触模型架构？[docs/transformer-primer.md](docs/transformer-primer.md) 用可运行的最小实验拆解 Q/K/V、FFN 与位置编码，并配有可离线直开的逐步可视化页面（`web/transformer.html` 与 `web/rwkv.html`）。
+
 ---
 
 ## 演示
@@ -121,7 +123,7 @@ flowchart TB
 # 1) 依赖（Blackwell 显卡必需 cu128 轮子）
 uv venv --python 3.12 .venv
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
-uv pip install triton-windows transformers flash-linear-attention fastapi "uvicorn[standard]"
+uv pip install triton-windows        # 仅 Windows 需要；Linux 如缺 triton 可装 triton
 uv pip install -e .
 
 # 2) 模型：BlinkDL pth → fla/HF 格式（权重从 ModelScope 获取）
@@ -132,7 +134,7 @@ python scripts/convert_model.py --pth RWKV-x070-World-1.5B-v3-20250127-ctx4096.p
 python -m stateswap.train --model models/rwkv7-1.5b-world-hf \
     --data data/neko_corpus_full.json --out personas/neko-1.5b --steps 4000 --lr 1e-4
 #   —— 或用人格炼丹厂一条龙（需在 .env 配 LLM 端点）：
-#   python -m stateswap.factory --card persona_cards/keji-neko.json all
+#   python -m stateswap.factory --card persona_cards/keji-neko.json --stage all
 #   卡片 → LLM 造数 → 训练 → 评测门禁 → 免重启上线（docs/persona-factory.md）
 
 # 4) 起服务（自动加载 personas/ 下所有人格）
@@ -197,7 +199,7 @@ curl -X POST http://127.0.0.1:8000/v1/personas/import_bundle \
 
 ## 研究发现
 
-围绕"S₀ 能做什么、不能做什么"的六组受控实验。每个研究命令可复现，
+围绕"S₀ 能做什么、不能做什么"的十组受控实验。每个研究命令可复现，
 原始 JSON 与报告一同入库：
 
 | 研究 | 一句话结论 | 报告 |
@@ -231,9 +233,11 @@ S₀ 几何的线性函数**。会话内首回合锁定相位；任何编辑、�
 src/stateswap/
   convert.py     BlinkDL .pth → fla/HF 权重映射（自适配自 fla 转换器）
   tokenizer.py   RWKV World 词表：字节 trie + 贪婪最长匹配，增量 UTF-8 解码
+  data.py        JSON/JSONL 数据集加载、分段编码与多轮链装箱
   s0.py          S0 容器、payload 加载（fp32/int8/rank4）、fla Cache 注入
   train.py       训练循环（NaN 防护、多轮链、热启动、层掩码）
   engine.py      人格注册、会话缓存、热切换、种子、流式生成
+  safety.py      人格名校验、路径越界防护（`safe_join`）、RFC 5987 响应头
   arithmetic.py  S0 插值 / 加减算子
   editing.py     低秩定向编辑：子空间切除 / 注入 / rank-k
   quant.py       S0 int8 量化（逐层头 scales）
@@ -244,10 +248,10 @@ src/stateswap/
   server.py      FastAPI：OpenAI 兼容 API + 会话 + WebUI 托管
   chat.py        终端 REPL
   cli.py         stateswap 命令入口
-web/             零依赖 HTML/CSS/JS 前端（亮/暗主题）
+web/             零依赖 HTML/CSS/JS 前端（聊天 WebUI + Transformer/RWKV 逐步可视化页）
 persona_cards/   人格卡片（factory 输入：人设 + 风格标记 + 种子对话 + 话题池）
-tests/           pytest（分词器 / 掩码 / 编辑 / 采样回归 / S0 梯度）
-docs/            13 份研究/运维报告 + 每个研究的原始 JSON + 教程 + 演示图
+tests/           pytest（分词器 / 掩码 / 编辑 / 采样回归 / HTTP 护栏 / S0 梯度）
+docs/            研究/运维报告 + 每个研究的原始 JSON + 教程 + 架构入门 + 演示图
 scripts/         一次性脚本：各研究探针、模型转换、数据构建、冒烟测试
 vendor/          fla 转换器原版 + BlinkDL 参考实现 + 词表（溯源见 NOTICE）
 data/            训练语料（许可与出处见 NOTICE）
@@ -255,11 +259,11 @@ data/            训练语料（许可与出处见 NOTICE）
 
 ## 路线图
 
-已完成：六研究状态科学弧线（[研究发现](#研究发现)）· O(1) 服务与热切换 ·
+已完成：状态科学研究系列（[研究发现](#研究发现)）· O(1) 服务与热切换 ·
 批量解码（6.29×）· int8/rank-4 压缩 · 人格炼丹厂 · 吸引子种子 ·
 带实时状态监视器的 WebUI。
 
-开放：
+近期完成：
 
 - [x] **三档标度扫描**——0.1B / 0.4B / 1.5B，全部人格用修复后的分词管线重训；
   混合形态**对状态容量不单调**（平滑交接 → 中段塌陷 → 共存窗）
@@ -268,7 +272,7 @@ data/            训练语料（许可与出处见 NOTICE）
 - [x] **HTTP 层测试**——`tests/test_server.py` 覆盖 21 个端点的护栏
   （人格名/路径校验、zip 体积与压缩比上限、RFC 5987 头、请求参数边界、
   OpenAI 错误体与 `finish_reason` 形状），用假引擎跑、不加载模型；
-  每条护栏都做过变异测试（删掉它，测试就失败）。测试总数 48 → 76（不含 slow）
+  每条护栏都做过变异测试（删掉它，测试就失败）。
 - [x] **种子的 WebUI 暴露**——会话对话框已有 🌱 种子锁定开关，接入 session API
 
 

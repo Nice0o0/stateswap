@@ -2,14 +2,14 @@
 
 ## 训练数据
 
-### personas/neko-0.1b, neko-0.4b（NekoQA 子集）
+### personas-legacy/neko-0.1b, neko-0.4b（NekoQA 子集）
 
 `data/nekoqa_smoke_200.json`：NekoQA-10K 猫娘问答数据集的 200 条冒烟子集，
 取自 https://github.com/No-22-Github/Preen/tree/main/train_data/NekoQA_10k
 （Apache-2.0，原作者 liumindmind，原始发布于
 https://huggingface.co/datasets/liumindmind/NekoQA-10K ）。
 
-### personas/neko-0.4b-v2（扩展猫娘语料）
+### personas/neko-1.5b 与 personas-legacy/neko-0.4b-v2（扩展猫娘语料）
 
 `data/neko_corpus_full.json`：3,095 对去重后的猫娘风格 {instruction, output}。
 NekoQA-10K 的原始 HF 数据在本项目环境下不可达（HF 直连被阻断，
@@ -25,7 +25,7 @@ ModelScope 镜像 mind666/NekoQA-10K 为空壳），故改用 ModelScope 上的�
 测试集（机器翻译评估数据，许可遵循上游发布方）合并 50 组手写口语对。
 构建脚本 `scripts/build_zh2en_corpus.py`。
 
-### personas/zh2en-0.4b, zh2en-0.4b-v2（中译英）
+### personas-legacy/zh2en-0.4b, zh2en-0.4b-v2（中译英）
 
 `data/zh2en_smoke.json`：50 组手写中译英样例（带指令前缀），MIT。
 `data/zh2en_bare.json`：同 50 组去掉指令前缀的裸句版（Preen 式

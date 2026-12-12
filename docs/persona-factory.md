@@ -23,7 +23,7 @@ STATESWAP_LLM_MODEL=deepseek-chat
 EOF
 
 # 2) 一条龙（服务在跑则自动注册；门禁不过则不注册、退出码 1）
-python -m stateswap.factory --card persona_cards/keji-neko.json all
+python -m stateswap.factory --card persona_cards/keji-neko.json --stage all
 
 # 3) 对话（model 字段就是人格名）
 curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" \
@@ -37,7 +37,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/jso
 
 ```jsonc
 {
-  "name": "keji-neko",          // 字母/数字/._- ，用作目录名与 model 字段
+  "name": "keji-neko",          // ASCII 字母/数字/._-，首字符须为字母或数字、不含 ".."（用作目录名与 model 字段）
   "description": "人格设定……",   // 喂给 LLM 的角色描述
   "style_markers": ["喵", "本喵", "（"],  // 风格命中判定 + 泄漏检测
   "seed_dialogs": [             // 2-5 条高质量示范，造数的语气标杆
@@ -62,7 +62,8 @@ curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/jso
 | register | `POST /v1/personas/register` 免重启注册 | 服务没跑则提示后跳过（人格已在磁盘，重启即自动加载） |
 
 中性事实探针（8 条固定）：法国首都/最大海洋/公里换算/水的化学式/中国首都/
-最大行星/`len` 函数/年天数——期望答案按大小写不敏感子串匹配。
+最大行星/`len` 函数/年天数——文本类答案按大小写不敏感子串匹配，纯数字答案（如 `1000`、`365`）
+加数字边界匹配（避免 `365` 误命中 `36500`）。
 
 ## 评测门禁怎么读
 
