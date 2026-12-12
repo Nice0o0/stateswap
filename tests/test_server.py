@@ -55,6 +55,7 @@ def _make_session(sid: str, persona: str):
 _GEN_STATS = {
     "degenerated": False, "prompt_tokens": 5, "completion_tokens": 2,
     "prefill_ms": 1.0, "decode_ms_per_token": 2.0, "session_memory_mb": 12.78,
+    "turns": 1,
 }
 
 
@@ -458,3 +459,117 @@ def test_stream_cancel_event_is_passed_to_engine(tmp_path):
             "".join(r.iter_text())
     assert seen.get("cancel") is not None
     assert seen["cancel"].is_set()      # finally 里置位，保证生成循环退出
+
+
+# ============ 6. 回归测试：版本 / mix / import 清理 / 参数透传 / 训练竞态 ============
+
+
+def test_app_version_matches_package_version(ctx):
+    import stateswap
+
+    c, _ = ctx
+    assert c.app.version == stateswap.__version__
+
+
+def test_mix_personas_strips_name_before_duplicate_check(ctx):
+    """回归：带前后空格的同名请求（' none '）不能绕过 409 覆盖已有灵魂。"""
+    c, _ = ctx
+    r = c.post("/v1/personas/mix", json={"a": "none", "b": "none", "alpha": 0.5, "name": " none "})
+    assert r.status_code == 409
+
+
+def test_import_bundle_cleans_up_dir_and_eval_on_load_failure(tmp_path):
+    """回归：import_bundle 注册失败时须清理 eval.json 与新建空目录，避免残留锁死后续导入/训练。"""
+    root = ProjectPaths(root=tmp_path)
+    root.personas.mkdir(parents=True, exist_ok=True)
+    root.data.mkdir(parents=True, exist_ok=True)
+    fake = FakeEngine(personas_root=root.personas)
+
+    def bad_register(name, path, meta=None):
+        raise RuntimeError("corrupt pt")
+
+    fake.register_persona = bad_register
+    app = create_app("unused", "unused", persona_dir=str(root.personas),
+                     paths=root, engine_factory=lambda: fake)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("s0.pt", b"bad")
+        z.writestr("meta.json", json.dumps({"name": "broken-p"}))
+        z.writestr("eval.json", b"{}")
+    with TestClient(app) as c:
+        r = c.post("/v1/personas/import_bundle", content=buf.getvalue())
+        assert r.status_code == 400
+    assert not (root.personas / "broken-p").exists()
+
+
+def test_stateless_chat_forwards_rep_penalty_and_ngram(tmp_path):
+    """回归：无会话 /v1/chat/completions 必须把 rep_penalty 与 no_repeat_ngram 透传给引擎。"""
+    root = ProjectPaths(root=tmp_path)
+    root.personas.mkdir(parents=True, exist_ok=True)
+    root.data.mkdir(parents=True, exist_ok=True)
+    fake = FakeEngine(personas_root=root.personas)
+    captured = {}
+
+    def spy_complete(persona, messages, max_new, temp, top_p, rep_penalty=1.25, no_repeat_ngram=8):
+        captured.update(rep_penalty=rep_penalty, no_repeat_ngram=no_repeat_ngram)
+        return {"reply": "ok", "truncated": False, **_GEN_STATS, "prompt_tokens": 3, "completion_tokens": 1}
+
+    fake.complete_from_messages = spy_complete
+    app = create_app("unused", "unused", persona_dir=str(root.personas),
+                     paths=root, engine_factory=lambda: fake)
+    with TestClient(app) as c:
+        r = c.post("/v1/chat/completions", json={
+            "model": "none", "messages": [{"role": "user", "content": "hi"}],
+            "rep_penalty": 1.6, "no_repeat_ngram": 4,
+        })
+        assert r.status_code == 200
+    assert captured == {"rep_penalty": 1.6, "no_repeat_ngram": 4}
+
+
+def test_stream_final_frame_includes_turns(ctx):
+    """回归：SSE 结束帧 stateswap 须带 turns 字段，供前端 blockAppendStats 同步轮数。"""
+    c, _ = ctx
+    s = c.post("/v1/sessions", json={"persona": "none"}).json()
+    with c.stream("POST", "/v1/chat/completions", json={
+        "model": "none", "session_id": s["session_id"], "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }) as r:
+        body = "".join(r.iter_text())
+    frames = [ln for ln in body.split("\n\n") if ln.strip()]
+    final = json.loads(frames[-2][len("data: "):])
+    assert final["stateswap"]["turns"] == 1
+
+
+def test_train_start_sets_running_before_return(tmp_path, monkeypatch):
+    """回归：/v1/train/start 返回前即同步置 running=True，防并发双训与首轮轮询误判完成。"""
+    import threading
+
+    import stateswap.train as train_mod
+
+    gate = threading.Event()
+    started = threading.Event()
+
+    def slow_train(cfg, progress_fn=None):
+        started.set()
+        gate.wait(timeout=5)
+        Path(cfg.out).mkdir(parents=True, exist_ok=True)
+        (Path(cfg.out) / "s0.pt").write_bytes(b"ok")
+        return {}
+
+    monkeypatch.setattr(train_mod, "train_s0", slow_train)
+    root = ProjectPaths(root=tmp_path)
+    root.personas.mkdir(parents=True, exist_ok=True)
+    root.data.mkdir(parents=True, exist_ok=True)
+    (root.data / "ds.json").write_text("[]", encoding="utf-8")
+    fake = FakeEngine(personas_root=root.personas)
+    app = create_app("unused", "unused", persona_dir=str(root.personas),
+                     paths=root, engine_factory=lambda: fake)
+    try:
+        with TestClient(app) as c:
+            r1 = c.post("/v1/train/start", json={"data": "ds.json", "persona_name": "p1", "steps": 10})
+            assert r1.status_code == 200
+            assert c.get("/v1/train/status").json()["running"] is True
+            r2 = c.post("/v1/train/start", json={"data": "ds.json", "persona_name": "p2", "steps": 10})
+            assert r2.status_code == 409
+    finally:
+        gate.set()

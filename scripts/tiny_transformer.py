@@ -621,8 +621,9 @@ def self_check(task: Task = TASK, cfg: ModelCfg = CFG) -> None:
     assert diff < 1e-5, "注意力实现与 SDPA 不一致"
 
     print(f"  [2] 未训练模型准确率: {accuracy(model, task, n=256):.0%}  (随机基线 ≈ {1 / len(task.words):.0%})")
-    probs = attn_probs(q, k, T, xs.device, cfg.head_dim)
-    print(f"  [3] 每行 attention 之和 = 1: {float(probs.sum(-1).min()):.4f} .. {float(probs.sum(-1).max()):.4f}")
+    with torch.no_grad():
+        probs = attn_probs(q, k, T, xs.device, cfg.head_dim)
+        print(f"  [3] 每行 attention 之和 = 1: {float(probs.sum(-1).min()):.4f} .. {float(probs.sum(-1).max()):.4f}")
 
     rng = random.Random(0)
     lens = [len(sample_example(task, rng)[0]) for _ in range(200)]

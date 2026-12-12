@@ -25,6 +25,8 @@ def _heads(s: torch.Tensor) -> torch.Tensor:
 
 def rank_k(s: torch.Tensor, k: int) -> torch.Tensor:
     """逐头 rank-k 截断（返回同形张量）。"""
+    if k < 0:
+        raise ValueError(f"k 必须 >= 0，收到 {k}")
     m = _heads(s).float()
     u, sv, vh = torch.linalg.svd(m)
     k = min(k, m.shape[-1])
@@ -35,7 +37,9 @@ def rank_k(s: torch.Tensor, k: int) -> torch.Tensor:
 
 
 def subspace_basis(ref: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """ref 逐头 SVD 前 k 个左/右奇异向量：U (…, 64, k)，V (…, k, 64)。"""
+    """ref 逐头 SVD 前 k 个左/右奇异向量：U (…, D, k)，V (…, k, D)。"""
+    if k < 0:
+        raise ValueError(f"k 必须 >= 0，收到 {k}")
     m = _heads(ref).float()
     u, _, vh = torch.linalg.svd(m)
     k = min(k, m.shape[-1])
@@ -66,7 +70,10 @@ def remove_subspace(
     """
     if not (0.0 < beta <= 1.0):
         raise ValueError(f"beta 必须在 (0, 1]，收到 {beta}")
-    U, V = subspace_basis(ref, k)          # U: (L·H, 64, k), V: (L·H, k, 64)
+    if s.shape != ref.shape:
+        raise ValueError(f"s 与 ref 形状不匹配: {tuple(s.shape)} vs {tuple(ref.shape)}")
+    U, V = subspace_basis(ref, k)          # U: (L·H, D, k), V: (L·H, k, D)
+    U, V = U.to(s.device), V.to(s.device)
     eye = torch.eye(s.shape[-1], dtype=torch.float32, device=s.device)
     PU = beta * (U @ U.transpose(1, 2))
     PV = beta * (V.transpose(1, 2) @ V)

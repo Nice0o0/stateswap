@@ -7,7 +7,7 @@
 实现刻意对齐 fla 的 RWKV-7（`fla/ops/rwkv7/fused_recurrent.py` 的那几行）：
     S_t = exp(w_t) ⊙ S_{t-1}  +  b_t (a_tᵀ S_{t-1})  +  k_t v_tᵀ      ← 衰减 + 擦 + 写
     o_t = S_t r_t                                                    ← 读
-其中 a_t = −k̂_t (L2 归一化), b_t = k̂_t·a_t, w_t < 0。
+其中 a_t = −k̂_t (L2 归一化), b_t = k̂_t ⊙ iclr_t (iclr ∈ (0,1)), w_t < 0。
 训练时用「折叠形式」（把衰减乘子提到求和外）来并行，与串行递推逐位等价，见 --check。
 
 产出：
@@ -351,7 +351,7 @@ def ablation(model: TinyRWKV7, task: Task, n: int = 384, seed: int = 1234) -> di
             getattr(blk.time_mix, name).data.copy_(saved[(id(blk), name)])
         blk.channel_mix.x_k.data.copy_(saved[(id(blk), "x_k_cm")])
 
-    # ④ 关掉衰减：w 置 0 → exp(w)=1，状态永不淡化（记忆无限累积）
+    # ④ 冻结动态衰减：w_b 置 0 → w 退化为常数 -0.6065·sigmoid(0) ≈ -0.303（失去逐 token 遗忘控制）
     saved_w = []
     for blk in model.blocks:
         saved_w.append(blk.time_mix.w_b.weight.data.clone())
@@ -360,7 +360,7 @@ def ablation(model: TinyRWKV7, task: Task, n: int = 384, seed: int = 1234) -> di
     for blk, w in zip(model.blocks, saved_w):
         blk.time_mix.w_b.weight.data.copy_(w)
 
-    # ⑤ 关掉擦除：a 置 1 → 擦除项为 0
+    # ⑤ 冻结动态擦除：a_b 置 0 → iclr 退化为常数 sigmoid(0) = 0.5（失去逐 token 擦除控制）
     saved_a = []
     for blk in model.blocks:
         saved_a.append((blk.time_mix.a_a.weight.data.clone(), blk.time_mix.a_b.weight.data.clone()))
@@ -468,35 +468,36 @@ def self_check(task: Task, cfg: Cfg) -> None:
         logits, states = model(xs)
 
     # 1) 串行递推 vs 折叠形式（训练时代的并行实现，两者必须逐位等价）
-    blk = model.blocks[0]
-    x = blk.ln1(model.emb(xs))
-    tm = blk.time_mix
-    prev = torch.zeros_like(x)
-    prev[:, 1:] = x[:, :-1]
-    delta = prev - x
-    r = tm.r_proj(x + delta * tm.x_r)
-    w = -0.6065306597126334 * torch.sigmoid(tm.w_b(tm.w_a(x + delta * tm.x_w)))
-    k = tm.k_proj(x + delta * tm.x_k)
-    v = tm.v_proj(x + delta * tm.x_v)
-    a = torch.sigmoid(tm.a_b(tm.a_a(x + delta * tm.x_a)))
-    T = x.shape[1]
-    H, hd = cfg.n_heads, cfg.head_dim
-    r_, w_, k_, v_, a_ = (t.view(1, T, H, hd) for t in (r, w, k, v, a))
-    kk = F.normalize(k_ * tm.k_k.view(1, 1, H, hd), dim=-1)
-    kf = k_.addcmul(k_ * (a_ - 1), tm.k_a.view(1, 1, H, hd))
+    with torch.no_grad():
+        blk = model.blocks[0]
+        x = blk.ln1(model.emb(xs))
+        tm = blk.time_mix
+        prev = torch.zeros_like(x)
+        prev[:, 1:] = x[:, :-1]
+        delta = prev - x
+        r = tm.r_proj(x + delta * tm.x_r)
+        w = -0.6065306597126334 * torch.sigmoid(tm.w_b(tm.w_a(x + delta * tm.x_w)))
+        k = tm.k_proj(x + delta * tm.x_k)
+        v = tm.v_proj(x + delta * tm.x_v)
+        a = torch.sigmoid(tm.a_b(tm.a_a(x + delta * tm.x_a)))
+        T = x.shape[1]
+        H, hd = cfg.n_heads, cfg.head_dim
+        r_, w_, k_, v_, a_ = (t.view(1, T, H, hd) for t in (r, w, k, v, a))
+        kk = F.normalize(k_ * tm.k_k.view(1, 1, H, hd), dim=-1)
+        kf = k_.addcmul(k_ * (a_ - 1), tm.k_a.view(1, 1, H, hd))
 
-    # 折叠形式：这个 toy 里擦除项依赖 S 自身（aᵀS），严格闭式不好分离，
-    # 所以这里改测另一条更本质的等价性 —— **纯衰减+写入** 的闭式与串行逐位一致。
-    # 正是这个性质让 chunk 并行成立（衰减乘子可以提到求和外面）。
-    S1 = torch.zeros(1, H, hd, hd)
-    S2 = torch.zeros(1, H, hd, hd)
-    for t in range(T):
-        S1 = torch.exp(w_[:, t])[:, :, :, None] * S1 + kf[:, t][:, :, :, None] * v_[:, t][:, :, None, :]
-    # 闭式：S_T = Σ_t exp(Σ_{u>t} w_u) · k_t v_tᵀ
-    for t in range(T):
-        mult = torch.exp(w_[:, t + 1:].sum(dim=1)) if t + 1 < T else torch.ones(1, H, hd, device=w.device)
-        S2 = S2 + mult[:, :, :, None] * kf[:, t][:, :, :, None] * v_[:, t][:, :, None, :]
-    diff = float((S1 - S2).abs().max())
+        # 折叠形式：这个 toy 里擦除项依赖 S 自身（aᵀS），严格闭式不好分离，
+        # 所以这里改测另一条更本质的等价性 —— **纯衰减+写入** 的闭式与串行逐位一致。
+        # 正是这个性质让 chunk 并行成立（衰减乘子可以提到求和外面）。
+        S1 = torch.zeros(1, H, hd, hd)
+        S2 = torch.zeros(1, H, hd, hd)
+        for t in range(T):
+            S1 = torch.exp(w_[:, t])[:, :, :, None] * S1 + kf[:, t][:, :, :, None] * v_[:, t][:, :, None, :]
+        # 闭式：S_T = Σ_t exp(Σ_{u>t} w_u) · k_t v_tᵀ
+        for t in range(T):
+            mult = torch.exp(w_[:, t + 1:].sum(dim=1)) if t + 1 < T else torch.ones(1, H, hd, device=w.device)
+            S2 = S2 + mult[:, :, :, None] * kf[:, t][:, :, :, None] * v_[:, t][:, :, None, :]
+        diff = float((S1 - S2).abs().max())
     print(f"  [1] 串行递推 vs 折叠形式，状态最大差: {diff:.2e}  (应 < 1e-4)")
     assert diff < 1e-4, "递推与折叠形式不等价"
 

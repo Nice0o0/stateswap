@@ -455,12 +455,12 @@ stage("shift", 2, "Token Shift：RWKV 的位置信息", "只用「上一个 toke
   root.appendChild(bars);
   const bn = document.createElement("p");
   bn.className = "note";
-  bn.textContent = "‖x[t−1] − x[t]‖：相邻两个 token 的差异有多大。t=0 没有前一个 token，所以是 0。";
+  bn.textContent = "‖x[t−1] − x[t]‖：相邻两个 token 的差异有多大。t=0 没有前一个 token（x[−1] 补零），所以 delta[0] = −x[0]，长度就是 ‖x[0]‖。";
   root.appendChild(bn);
 
   const math = document.createElement("div");
   math.className = "math mono";
-  math.innerHTML = `delta[t] = x[t−1] − x[t]          <span class="c">// t=0 时补零 → delta=0</span>
+  math.innerHTML = `delta[t] = x[t−1] − x[t]          <span class="c">// t=0 时 x[−1]=0 → delta[0] = −x[0]</span>
 x_r = x + delta * coef_r        <span class="c">// 六路各自混，系数逐通道可学习</span>
 x_w = x + delta * coef_w
 x_k = x + delta * coef_k
@@ -500,7 +500,7 @@ stage("recurrence", 3, "状态更新：衰减 · 擦除 · 写入 · 读出", "�
 
 o_t = <span class="hl">S_t r_t</span>                          <span class="c">← 读出</span>
 
-其中 a_t = −k̂_t（k̂ = L2 归一化后的 key），b_t = k̂_t·a_t，w_t < 0`;
+其中 a_t = −k̂_t（k̂ = L2 归一化后的 key），b_t = k̂_t ⊙ iclr_t（iclr ∈ (0,1)），w_t < 0`;
   root.appendChild(math);
 
   const grid = document.createElement("div");
@@ -528,8 +528,8 @@ o_t = <span class="hl">S_t r_t</span>                          <span class="c">�
   ab.className = "mini";
   ab.innerHTML = `<tr><th>拆掉哪一项</th><th>准确率</th><th>说明</th></tr>
     <tr><td>完整模型</td><td class="num">${(ABL.baseline*100).toFixed(1)}%</td><td>—</td></tr>
-    <tr><td><b>关掉衰减</b>（exp(w)=1）</td><td class="num">${(ABL.no_decay*100).toFixed(1)}%</td><td>状态永不淡化，旧信息堆积成噪声</td></tr>
-    <tr><td><b>关掉擦除</b>（a=1）</td><td class="num">${(ABL.no_erase*100).toFixed(1)}%</td><td>旧值无法被改写，只能层层叠加</td></tr>
+    <tr><td><b>冻结动态衰减</b>（w_b=0 → 固定衰减）</td><td class="num">${(ABL.no_decay*100).toFixed(1)}%</td><td>失去逐 token 自适应遗忘，衰减退化为常数</td></tr>
+    <tr><td><b>冻结动态擦除</b>（a_b=0 → 固定 iclr=0.5）</td><td class="num">${(ABL.no_erase*100).toFixed(1)}%</td><td>失去逐 token 擦除强度调节</td></tr>
     <tr><td>关掉 token shift</td><td class="num">${(ABL.no_token_shift*100).toFixed(1)}%</td><td>失去局部顺序</td></tr>`;
   root.appendChild(ab);
   const abn = document.createElement("p");
@@ -792,8 +792,8 @@ stage("ablation", 8, "拆掉每个部件看掉多少", "每一项都是「扣掉
     ["清零 L1 的 Channel-Mix", ABL.zero_chmix_L1, "逐 token 变换被拆"],
     ["清零 L2 的 Channel-Mix", ABL.zero_chmix_L2, "同上"],
     ["去掉 token shift", ABL.no_token_shift, "失去局部顺序"],
-    ["关掉衰减（exp(w)=1）", ABL.no_decay, "记忆无限累积成噪声"],
-    ["关掉擦除（a=1）", ABL.no_erase, "旧值只能叠加不能改写"],
+    ["冻结动态衰减（w_b=0）", ABL.no_decay, "衰减退化为常数，失去逐 token 遗忘控制"],
+    ["冻结动态擦除（a_b=0）", ABL.no_erase, "擦除强度退化为常数 0.5，失去自适应改写"],
   ];
   const bars = document.createElement("div");
   bars.className = "bars";

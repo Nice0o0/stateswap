@@ -652,3 +652,190 @@ def test_remove_subspace_rejects_bad_beta_and_layers():
         remove_subspace(s0, ref, k=2, layers=(2, 2))
     with pytest.raises(ValueError):
         remove_subspace(s0, ref, k=2, layers=(0, 9))
+    with pytest.raises(ValueError):
+        remove_subspace(s0, torch.randn(2, 2, 64, 64), k=2)
+    with pytest.raises(ValueError):
+        remove_subspace(s0, ref, k=-1)
+
+
+# ---------- 回归测试：本次修复的边界与状态 bug ----------
+
+
+def test_sample_no_repeat_unigram():
+    """回归：no_repeat_ngram=1 此前因 recent[-0:] == recent[0:] 而静默失效。"""
+    logits = torch.tensor([5.0, 4.0, 2.0, 0.5])
+    recent = [0, 1]
+    assert _sample(logits, recent, no_repeat_ngram=1) == 2
+
+
+def test_lowrank_non_64_head_dim_and_validation():
+    """回归：svd_truncate 不再硬编码 head_dim=64，且校验 k>=1。"""
+    from stateswap.lowrank import lowrank_reconstruct, svd_truncate
+
+    s0 = torch.randn(2, 3, 16, 16)
+    rec = lowrank_reconstruct(svd_truncate(s0, 32))  # k > D 自动夹到 D=16
+    assert rec.shape == s0.shape
+    assert torch.allclose(rec, s0, atol=1e-4)
+    with pytest.raises(ValueError):
+        svd_truncate(s0, 0)
+
+
+def test_load_card_rejects_dotdot_and_non_ascii(tmp_path):
+    """回归：factory.load_card 与 safety.validate_name 对齐，拒绝 '..' 与非 ASCII 名。"""
+    from stateswap.factory import load_card
+
+    for bad in ("..", "a..b", ".hidden", "猫娘"):
+        with pytest.raises(ValueError):
+            load_card(_write_card(tmp_path, name=bad))
+
+
+def test_generate_corpus_terminates_on_repeated_llm_errors(tmp_path, monkeypatch):
+    """回归：LLM 持续失败/不可解析时 generate_corpus 必须在 max_calls 内退出而非死循环。"""
+    from stateswap import factory
+
+    card = factory.load_card(_write_card(tmp_path, n_pairs=50, topics=["t1", "t2"]))
+    monkeypatch.setattr(factory, "llm_config", lambda: {
+        "base_url": "http://127.0.0.1:9", "api_key": "sk-test", "model": "dummy",
+    })
+    attempts = {"n": 0}
+
+    def failing_chat(self, messages, **kw):
+        attempts["n"] += 1
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(factory.OpenAICompat, "chat", failing_chat)
+    with pytest.raises(SystemExit):
+        factory.generate_corpus(card, batch_size=25, log=lambda *a, **k: None)
+    assert attempts["n"] > 0
+
+
+def test_parse_train_layers():
+    from stateswap.train import _parse_train_layers
+
+    assert _parse_train_layers(None) is None
+    assert _parse_train_layers("0:8") == (0, 8)
+    with pytest.raises(ValueError):
+        _parse_train_layers("8")
+    with pytest.raises(ValueError):
+        _parse_train_layers("0:4:8")
+
+
+def _make_stub_engine(token_seq: list[int], vocab_bytes: list[bytes]):
+    """构造不依赖真实权重/GPU 的最小 Engine 桩，用于单测流式与批量解码逻辑。"""
+    from types import SimpleNamespace
+
+    from fla.models.utils import Cache
+
+    from stateswap.engine import Engine, Persona, Session
+
+    eng = object.__new__(Engine)
+    eng.device = "cpu"
+    eng.personas_root = None
+    eng.personas = {}
+    eng.sessions = {}
+    import threading
+    eng._lock = threading.Lock()
+
+    class StubTok:
+        def __init__(self):
+            self.id_to_bytes = vocab_bytes
+            self.vocab_size = len(vocab_bytes)
+
+        def encode(self, text: str) -> list[int]:
+            return [1, 2]
+
+        def decode(self, ids: list[int]) -> str:
+            return b"".join(self.id_to_bytes[i] for i in ids if 0 < i < self.vocab_size).decode(
+                "utf-8", errors="replace"
+            )
+
+    class StubModel:
+        def __init__(self):
+            self.config = SimpleNamespace(num_hidden_layers=1, hidden_size=8, head_dim=4)
+            self.step = 0
+
+        def __call__(self, input_ids, past_key_values, use_cache=True):
+            B, T = input_ids.shape
+            cur = past_key_values[0]
+            # 模拟 fla Cache：每次前向用全新张量覆盖 recurrent_state（而非原地改外部 dict）
+            rec = cur["recurrent_state"]
+            if rec.dim() == 3:
+                rec = rec.unsqueeze(0)
+            past_key_values.update(
+                recurrent_state=rec + 1.0,
+                conv_state=cur["conv_state"] + 1.0,
+                ffn_state=cur["ffn_state"] + 1.0,
+                layer_idx=0,
+                offset=T,
+            )
+            logits = torch.full((B, T, len(vocab_bytes)), -10.0)
+            nxt = token_seq[min(self.step, len(token_seq) - 1)]
+            logits[:, -1, nxt] = 10.0
+            self.step += 1
+            return SimpleNamespace(logits=logits)
+
+    eng.tok = StubTok()
+    eng.model = StubModel()
+    eng.personas["none"] = Persona("none", torch.zeros(1, 2, 4, 4))
+
+    def _new_sess(sid: str) -> Session:
+        c = Cache()
+        c.update(
+            recurrent_state=torch.zeros(1, 2, 4, 4),
+            conv_state=torch.zeros(1, 8),
+            ffn_state=torch.zeros(1, 8),
+            layer_idx=0,
+            offset=0,
+        )
+        s = Session(session_id=sid, persona_name="none", cache=c, context_replay=0)
+        eng.sessions[sid] = s
+        return s
+
+    return eng, _new_sess
+
+
+def test_stream_prompt_emits_prefix_before_double_newline():
+    """回归：单个 token 解码为 '喵~\\n\\n' 时，停轮前的正文 '喵~' 必须通过 delta 发出。"""
+    vocab = [b"", b"a", b"b", "喵~\n\n".encode("utf-8")]
+    eng, new_sess = _make_stub_engine([3], vocab)
+    sess = new_sess("s1")
+    chunks = list(eng.chat_stream(sess.session_id, "hi", max_new_tokens=4, temperature=0.0, guard=False))
+    deltas = "".join(c["delta"] for c in chunks if "delta" in c)
+    assert deltas == "喵~"
+    assert chunks[-1]["reply"] == "喵~"
+
+
+def test_batch_chat_writes_back_updated_cache_and_handles_empty():
+    """回归：batch_chat 必须从实时 stacked_cache 写回解码后的状态，且空列表安全返回。"""
+    vocab = [b"", b"a", b"b", "喵".encode("utf-8"), b"\n\n"]
+    eng, new_sess = _make_stub_engine([3, 3, 4], vocab)
+    assert eng.batch_chat([], []) == []
+    s1, s2 = new_sess("b1"), new_sess("b2")
+    res = eng.batch_chat([s1.session_id, s2.session_id], ["hi", "hello"], max_new_tokens=4)
+    assert len(res) == 2
+    # prefill(+1) 之后又跑了至少 1 步 batch decode(+1)，所以写回后的 recurrent_state 必须 >= 2.0
+    # 旧 bug 读的是 decode 前的 stacked dict，数值卡在 1.0。
+    assert float(s1.cache[0]["recurrent_state"].min()) >= 2.0
+    assert float(s2.cache[0]["recurrent_state"].min()) >= 2.0
+
+
+def test_stream_prompt_deep_rollback_reverts_history_and_turns():
+    """回归：连续退化触发多级回滚（levels > 1）时，history 与 turns 同步回退。"""
+    vocab = [b"", b"a", b"b", "好".encode("utf-8"), b"\n\n"]
+    eng, new_sess = _make_stub_engine([3, 4], vocab)
+    sess = new_sess("r1")
+    # 第 1 轮正常对话
+    r1 = eng.chat(sess.session_id, "第一轮", max_new_tokens=4, temperature=0.0, guard=True)
+    assert r1["degenerated"] is False
+    assert sess.turns == 1 and len(sess.history) == 2
+
+    # 切到空回复（沉默型退化）连发两轮：第 1 次 streak=1 回滚本轮，第 2 次 streak=2 回滚前 1 轮
+    eng.model.step = 0
+    eng, _ = _make_stub_engine([4], vocab)
+    eng.sessions["r1"] = sess
+    d1 = eng.chat("r1", "退化1", max_new_tokens=4, temperature=0.0, guard=True)
+    assert d1["degenerated"] is True
+    assert sess.turns == 1 and len(sess.history) == 2
+    d2 = eng.chat("r1", "退化2", max_new_tokens=4, temperature=0.0, guard=True)
+    assert d2["degenerated"] is True
+    assert sess.turns == 0 and sess.history == []

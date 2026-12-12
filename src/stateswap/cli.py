@@ -41,8 +41,9 @@ def main() -> None:
 
     p = sub.add_parser("serve", help="run the OpenAI-compatible server")
     p.add_argument("--model", required=True)
-    p.add_argument("--persona-dir", default="personas")
-    p.add_argument("--vocab", default="vendor/rwkv_vocab_v20230424.txt")
+    p.add_argument("--persona-dir", default=None)
+    p.add_argument("--vocab", default=None)
+    p.add_argument("--root", default=None)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
 
@@ -58,22 +59,27 @@ def main() -> None:
         convert_rwkv7_pth(args.pth, args.out, precision=args.precision)
         print("saved to", args.out)
     elif args.cmd == "train":
-        from .train import TrainConfig, train_s0
+        from .train import TrainConfig, _parse_train_layers, train_s0
 
         train_s0(
             TrainConfig(model_dir=args.model, vocab=args.vocab, data=args.data, out=args.out,
                         steps=args.steps, lr=args.lr, ctx=args.ctx, turns=args.turns,
                         batch_size=args.batch_size, init_from=args.init_from,
-                        train_layers=(tuple(int(x) for x in args.train_layers.split(":"))
-                                      if args.train_layers else None),
+                        train_layers=_parse_train_layers(args.train_layers),
                         val_frac=args.val_frac, eval_every=args.eval_every,
                         resume=args.resume)
         )
     elif args.cmd == "serve":
         from .server import main as serve_main
 
-        sys.argv = ["stateswap", "--model", args.model, "--persona-dir", args.persona_dir,
-                    "--vocab", args.vocab, "--host", args.host, "--port", str(args.port)]
+        argv = ["stateswap", "--model", args.model, "--host", args.host, "--port", str(args.port)]
+        if args.persona_dir is not None:
+            argv += ["--persona-dir", args.persona_dir]
+        if args.vocab is not None:
+            argv += ["--vocab", args.vocab]
+        if args.root is not None:
+            argv += ["--root", args.root]
+        sys.argv = argv
         serve_main()
     elif args.cmd == "chat":
         from .chat import run_chat

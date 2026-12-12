@@ -30,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
+from . import __version__
 from .engine import MAX_CONTEXT_REPLAY, MAX_NEW_TOKENS_LIMIT, Engine, SessionBusy
 from .safety import content_disposition, safe_join, validate_name
 
@@ -178,7 +179,7 @@ def create_app(
         yield
         # shutdown：状态在内存中，无需持久化
 
-    app = FastAPI(title="stateswap", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="stateswap", version=__version__, lifespan=lifespan)
     state = {"engine": None}
     paths = paths or ProjectPaths()
 
@@ -410,7 +411,14 @@ def create_app(
                 raise ValueError(f"{entry} 解压后过大（{info.file_size} > {MAX_ENTRY_BYTES}）")
             if info.compress_size and info.file_size > MAX_COMPRESSION_RATIO * info.compress_size:
                 raise ValueError(f"{entry} 压缩比异常（疑似 zip 炸弹）")
-            return z.read(entry)
+            # 有界读取：防止恶意 zip 伪造 header 中的 file_size 绕过体积上限
+            with z.open(entry) as f:
+                raw = f.read(MAX_ENTRY_BYTES + 1)
+            if len(raw) > MAX_ENTRY_BYTES:
+                raise ValueError(f"{entry} 实际解压体积超限（> {MAX_ENTRY_BYTES}）")
+            if info.compress_size and len(raw) > MAX_COMPRESSION_RATIO * info.compress_size:
+                raise ValueError(f"{entry} 实际压缩比异常（疑似 zip 炸弹）")
+            return raw
 
         try:
             with zipfile.ZipFile(io.BytesIO(body)) as z:
@@ -428,22 +436,34 @@ def create_app(
             raise HTTPException(400, str(e))
         if name in engine.personas:
             raise HTTPException(409, f"persona {name} already exists")
-        root = engine.personas_root or (Path(engine.model_dir).parent.parent / "personas")
+        root = engine.personas_root or paths.personas
         try:
             out_dir = safe_join(root, name)
         except ValueError as e:
             raise HTTPException(400, str(e))
+        existed = out_dir.exists()
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "s0.pt").write_bytes(data)
         if eval_bytes:
             (out_dir / "eval.json").write_bytes(eval_bytes)
+
+        def _cleanup_failed_import() -> None:
+            (out_dir / "s0.pt").unlink(missing_ok=True)
+            if eval_bytes:
+                (out_dir / "eval.json").unlink(missing_ok=True)
+            if not existed:
+                try:
+                    out_dir.rmdir()
+                except OSError:
+                    pass
+
         try:
             persona = engine.register_persona(name, str(out_dir / "s0.pt"))
         except Exception as e:  # noqa: BLE001
-            (out_dir / "s0.pt").unlink(missing_ok=True)
+            _cleanup_failed_import()
             raise HTTPException(400, f"cannot load bundle: {type(e).__name__}: {e}")
         if persona is None:
-            (out_dir / "s0.pt").unlink(missing_ok=True)
+            _cleanup_failed_import()
             raise HTTPException(400, "S0 shape does not match the loaded base model")
         return {"name": persona.name, "size_mb": round(persona.size_mb, 2)}
 
@@ -480,6 +500,8 @@ def create_app(
             if engine.sessions[req.session_id].persona_name != persona:
                 try:
                     engine.swap_persona(req.session_id, persona)
+                except KeyError as e:
+                    raise HTTPException(404, str(e))
                 except SessionBusy as e:
                     raise HTTPException(409, str(e))
             session_id = req.session_id
@@ -534,6 +556,7 @@ def create_app(
                                                 "session_memory_mb": piece["session_memory_mb"],
                                                 "degenerated": piece.get("degenerated", False),
                                                 "truncated": piece.get("truncated", False),
+                                                "turns": piece.get("turns"),
                                             },
                                             "usage": {
                                                 "prompt_tokens": piece["prompt_tokens"],
@@ -574,6 +597,7 @@ def create_app(
             result = await run_in_threadpool(
                 engine.complete_from_messages,
                 persona, messages, req.max_tokens, req.temperature, req.top_p,
+                rep_penalty=req.rep_penalty, no_repeat_ngram=req.no_repeat_ngram,
             )
         except SessionBusy as e:
             raise HTTPException(409, str(e))
@@ -604,6 +628,7 @@ def create_app(
                 "session_memory_mb": result["session_memory_mb"],
                 "degenerated": result.get("degenerated", False),
                 "truncated": result.get("truncated", False),
+                "turns": result.get("turns"),
             },
         }
 
@@ -626,16 +651,18 @@ def create_app(
                 f"{req.a}={list(sa)}，{req.b}={list(sb)}。"
                 f"0.1B 底座的人格只能和 0.1B 的混，0.4B 和 0.4B 的混。",
             )
-        if not req.name.strip():
-            raise HTTPException(400, "persona name required")
-        if req.name in engine.personas:
-            raise HTTPException(409, f"persona {req.name} already exists")
+        try:
+            name = validate_name(req.name)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if name in engine.personas:
+            raise HTTPException(409, f"persona {name} already exists")
         from .arithmetic import interpolate
 
         tensor = interpolate(engine.personas[req.a].s0, engine.personas[req.b].s0, req.alpha)
         try:
             persona = engine.register_tensor(
-                req.name, tensor, {"mix": {"a": req.a, "b": req.b, "alpha": req.alpha}}
+                name, tensor, {"mix": {"a": req.a, "b": req.b, "alpha": req.alpha}}
             )
         except ValueError as e:
             raise HTTPException(400, str(e))
@@ -645,6 +672,7 @@ def create_app(
 
     # ---------------- training from the WebUI ----------------
 
+    train_lock = threading.Lock()
     TRAIN_STATE = {"running": False, "error": None, "persona": None}
 
     @app.get("/v1/train/datasets")
@@ -654,13 +682,12 @@ def create_app(
 
     @app.get("/v1/train/status")
     def train_status():
-        return TRAIN_STATE
+        with train_lock:
+            return dict(TRAIN_STATE)
 
     @app.post("/v1/train/start")
     def train_start(req: TrainRequest = Body(...)):
         engine = _engine()
-        if TRAIN_STATE["running"]:
-            raise HTTPException(409, "a training run is already in progress")
         try:
             name = validate_name(req.persona_name)
         except ValueError as e:
@@ -668,25 +695,33 @@ def create_app(
         data_path = paths.data / Path(req.data).name
         if not data_path.is_file():
             raise HTTPException(404, f"dataset {req.data} not found")
-        # 训练产物写进人格目录：同名人格会被整个覆盖（12.6MB 重训一次就没了）
-        if name in engine.personas or (paths.personas / name).exists():
-            raise HTTPException(
-                409, f"persona {name} already exists（换一个名字训练，或先删除旧人格目录）"
+        out_root = engine.personas_root or paths.personas
+        try:
+            out_dir = safe_join(out_root, name)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        with train_lock:
+            if TRAIN_STATE["running"]:
+                raise HTTPException(409, "a training run is already in progress")
+            # 训练产物写进人格目录：同名人格会被整个覆盖（12.6MB 重训一次就没了）
+            if name in engine.personas or out_dir.exists():
+                raise HTTPException(
+                    409, f"persona {name} already exists（换一个名字训练，或先删除旧人格目录）"
+                )
+            # 在启动后台线程前同步置 running=True，消除并发启动竞态与首轮轮询误判完成
+            TRAIN_STATE.update(
+                running=True, done=False, error=None, step=0, total=req.steps,
+                loss=None, lr=None, persona=name,
             )
 
         def _worker():
             from .train import TrainConfig, train_s0
 
-            TRAIN_STATE.update(
-                running=True, error=None, step=0, total=req.steps, loss=None,
-                lr=None, persona=name,
-            )
-
             def progress(step, total, loss, lr, gnorm, s0_inf):
-                TRAIN_STATE.update(step=step, total=total, loss=loss, lr=lr)
+                with train_lock:
+                    TRAIN_STATE.update(step=step, total=total, loss=loss, lr=lr)
 
             try:
-                out_dir = paths.personas / name
                 cfg = TrainConfig(
                     model_dir=engine.model_dir,
                     vocab=str(paths.vocab),
@@ -701,9 +736,11 @@ def create_app(
                 )
                 train_s0(cfg, progress_fn=progress)
                 engine.register_persona(name, str(out_dir / "s0.pt"))
-                TRAIN_STATE.update(running=False, done=True, step=req.steps)
+                with train_lock:
+                    TRAIN_STATE.update(running=False, done=True, step=req.steps)
             except Exception as e:  # noqa: BLE001
-                TRAIN_STATE.update(running=False, done=True, error=repr(e)[:300])
+                with train_lock:
+                    TRAIN_STATE.update(running=False, done=True, error=repr(e)[:300])
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"started": True, "persona": name}
@@ -714,15 +751,6 @@ def create_app(
         app.mount("/", StaticFiles(directory=str(web_dir), html=True), name="web")
 
     return app
-
-
-def _default_paths() -> "ProjectPaths":
-    """仓库布局的默认根：优先当前工作目录（wheel 安装时 __file__ 指向
-    site-packages，用它拼 data/ 与 web/ 会找错地方）。"""
-    cwd = Path.cwd()
-    if (cwd / "src" / "stateswap").is_dir() or (cwd / "web").is_dir():
-        return ProjectPaths(root=cwd)
-    return ProjectPaths(root=Path(__file__).resolve().parents[2])
 
 
 def main():

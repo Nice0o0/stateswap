@@ -57,25 +57,17 @@ def bench_serving(engine: Engine, persona_a: str, persona_b: str, turns: int = 1
     out["decode_wall_s_128tok"] = round(time.perf_counter() - t0, 2)
     engine.drop_session(session.session_id)
 
-    # 3) session-mode vs stateless-mode prefill latency as history grows
+    # 3) session-mode prefill latency as history grows（stateless 延迟在 bench_prefill_only 测量）
     sess = engine.new_session(persona_a)
     session_prefill = []
-    stateless_prefill = []
     utterances = [
         "我们继续聊聊吧", "你今天过得怎么样？", "给我讲个小故事", "再来一个短的",
         "说说你的爱好", "你喜欢的食物是什么？", "今天天气不错对吧", "推荐一部电影",
         "周末有什么计划？", "最近在读什么书？", "给我出个谜语", "再讲一个笑话",
     ][:turns]
-    for i, u in enumerate(utterances):
+    for u in utterances:
         result = engine.chat(sess.session_id, u, max_new_tokens=24, temperature=1.0)
         session_prefill.append(result["prefill_ms"])
-        # stateless: 从零重放全部历史（i 轮 user+assistant 对 + 新输入）
-        engine.complete_from_messages(
-            persona_a,
-            [{"role": "user", "content": x} for x in utterances[: i]] + [{"role": "user", "content": u}],
-            max_new_tokens=1,
-        )
-        stateless_prefill.append(None)  # 延迟在下方用 prefill-only 测量
     engine.drop_session(sess.session_id)
     out["session_prefill_ms_by_turn"] = session_prefill
     out["stateless_turns"] = turns
@@ -122,7 +114,7 @@ def main() -> None:
     ap.add_argument("--model", required=True)
     ap.add_argument("--vocab", default="vendor/rwkv_vocab_v20230424.txt")
     ap.add_argument("--persona-dir", default="personas")
-    ap.add_argument("--persona", default="neko-0.4b")
+    ap.add_argument("--persona", default="neko-1.5b")
     ap.add_argument("--turns", type=int, default=12)
     ap.add_argument("--out", default="docs/benchmarks.json")
     args = ap.parse_args()

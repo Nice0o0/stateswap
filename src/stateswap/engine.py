@@ -369,10 +369,17 @@ class Engine:
         persona = self.personas.get(session.persona_name)
         if persona is None:
             # 人格已从注册表移除（/v1/personas/{name} DELETE）：会话状态仍在，
-            # 但没有可比的 S₀ 锚点——返回 cos=0 而不是 500（WebUI 监视器轮询）。
+            # 仍可上报各层真实范数，仅余弦锚点不可用（避免 WebUI 监视器 500）。
+            layers = []
+            for i in range(self.model.config.num_hidden_layers):
+                st = _recurrent_4d(session.cache[i]["recurrent_state"])
+                layers.append({
+                    "i": i,
+                    "norm": round(float(st.float().norm()), 2),
+                    "cos_s0": 0.0,
+                })
             return {"persona": session.persona_name, "turns": session.turns,
-                    "layers": [{"i": i, "norm": 0.0, "cos_s0": 0.0}
-                               for i in range(self.model.config.num_hidden_layers)],
+                    "layers": layers,
                     "note": "persona is no longer registered; cos unavailable"}
         ref = persona.s0  # (L, H, 64, 64), CPU
         layers = []
@@ -424,12 +431,15 @@ class Engine:
             # 封禁会补全近期已出现 n-gram 的候选 token：精确打断短语级复读循环，
             # 又不影响单 token 的自然重复（语气词等）
             n = no_repeat_ngram
-            prefix = tuple(recent[-(n - 1):])
-            banned = {
-                recent[i + n - 1]
-                for i in range(len(recent) - n + 1)
-                if tuple(recent[i:i + n - 1]) == prefix
-            }
+            if n == 1:
+                banned = set(recent)
+            else:
+                prefix = tuple(recent[-(n - 1):])
+                banned = {
+                    recent[i + n - 1]
+                    for i in range(len(recent) - n + 1)
+                    if tuple(recent[i:i + n - 1]) == prefix
+                }
             if banned and len(banned) < logits.numel():
                 backup = logits.clone()
                 logits[list(banned)] = float("-inf")
@@ -562,11 +572,12 @@ class Engine:
             del session.snapshots[:-SNAPSHOT_LEVELS]
         prompt_ids = self.tok.encode(prompt)
         t_prefill0 = time.perf_counter()
-        out = self.model(
-            input_ids=torch.tensor([prompt_ids], device=self.device),
-            past_key_values=session.cache,
-            use_cache=True,
-        )
+        with torch.no_grad():
+            out = self.model(
+                input_ids=torch.tensor([prompt_ids], device=self.device),
+                past_key_values=session.cache,
+                use_cache=True,
+            )
         prefill_ms = (time.perf_counter() - t_prefill0) * 1000
 
         generated: list[int] = []
@@ -590,6 +601,7 @@ class Engine:
                     break
                 generated.append(nxt)
                 recent.append(nxt)
+                prev_len = len(full_text)
                 delta = inc.decode(self.tok.id_to_bytes[nxt])
                 full_text += delta
                 stop = False
@@ -609,6 +621,10 @@ class Engine:
                     full_text = full_text[: len(full_text) - len(delta)]
                     stop = True
                 if stop:
+                    # 若当前 token 在停轮边界前仍包含正文（如 "喵~\n\n"），补发该前缀
+                    emit = full_text[prev_len:]
+                    if emit:
+                        yield {"delta": emit}
                     stopped = True
                     break
                 if delta:
@@ -630,6 +646,13 @@ class Engine:
             levels = min(session.degenerate_streak, len(session.snapshots))
             restore = session.snapshots[-levels]
             del session.snapshots[-levels:]
+            # 深度回滚（levels > 1）会撤销前面 (levels - 1) 轮的状态，
+            # 同步回退 history 与 turns，避免 context_replay 把毒化轮次重新灌回状态。
+            reverted_turns = levels - 1
+            if reverted_turns > 0:
+                session.turns = max(0, session.turns - reverted_turns)
+                if remember is not None and session.history:
+                    del session.history[-2 * reverted_turns :]
             with torch.no_grad():
                 for i in range(self.model.config.num_hidden_layers):
                     rec, conv, ffn = restore[i]
@@ -668,6 +691,8 @@ class Engine:
         max_new_tokens: int = 128,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        rep_penalty: float = 1.25,
+        no_repeat_ngram: int = 8,
     ) -> list[dict]:
         """多会话批量解码：把 B 个会话的递归状态沿 batch 维堆叠，
         一次前向推进 B 个会话。RWKV 无 attention，batch 成本近似线性，
@@ -676,6 +701,9 @@ class Engine:
         返回每个会话的 {"reply", "completion_tokens"} 列表（顺序同输入）。"""
         if len(session_ids) != len(user_texts):
             raise ValueError("session_ids and user_texts length mismatch")
+        if not session_ids:
+            return []
+        max_new_tokens = max(1, min(int(max_new_tokens), MAX_NEW_TOKENS_LIMIT))
         sessions = [self.sessions[sid] for sid in session_ids]
         acquired: list[Session] = []
         try:
@@ -689,40 +717,62 @@ class Engine:
 
             # 1) 逐会话预填充（长度不同，各自 B=1 prefill）
             prefill_logits = []
-            for s, text in zip(sessions, user_texts):
-                prompt = "User: " + text + "\n\nAssistant: "
-                ids = self.tok.encode(prompt)
-                out = self.model(
-                    input_ids=torch.tensor([ids], device=self.device),
-                    past_key_values=s.cache, use_cache=True,
-                )
-                prefill_logits.append(out.logits[0, -1])
-                s.last_used = time.time()
+            recent_ids: list[list[int]] = []
+            with torch.no_grad():
+                for s, text in zip(sessions, user_texts):
+                    prompt = "User: " + text + "\n\nAssistant: "
+                    ids = self.tok.encode(prompt)
+                    out = self.model(
+                        input_ids=torch.tensor([ids], device=self.device),
+                        past_key_values=s.cache, use_cache=True,
+                    )
+                    prefill_logits.append(out.logits[0, -1])
+                    recent_ids.append(list(ids))
+                    s.last_used = time.time()
 
             # 2) 状态沿 batch 维堆叠成共享 Cache
-            stacked: dict[int, dict[str, torch.Tensor]] = {}
-            for i in range(L):
-                stacked[i] = {
-                    "recurrent_state": torch.cat(
-                        [_recurrent_4d(s.cache[i]["recurrent_state"]) for s in sessions], dim=0),
-                    "conv_state": torch.cat(
-                        [s.cache[i]["conv_state"] for s in sessions], dim=0),
-                    "ffn_state": torch.cat(
-                        [s.cache[i]["ffn_state"] for s in sessions], dim=0),
-                }
             stacked_cache = Cache()
             for i in range(L):
-                stacked_cache.update(layer_idx=i, offset=0, **stacked[i])
+                stacked_cache.update(
+                    layer_idx=i,
+                    offset=0,
+                    recurrent_state=torch.cat(
+                        [_recurrent_4d(s.cache[i]["recurrent_state"]) for s in sessions], dim=0),
+                    conv_state=torch.cat(
+                        [s.cache[i]["conv_state"] for s in sessions], dim=0),
+                    ffn_state=torch.cat(
+                        [s.cache[i]["ffn_state"] for s in sessions], dim=0),
+                )
+
+            def _snapshot_slot(b_idx: int) -> dict[int, dict[str, torch.Tensor]]:
+                return {
+                    i: {
+                        k: stacked_cache[i][k][b_idx : b_idx + 1].contiguous()
+                        for k in ("recurrent_state", "conv_state", "ffn_state")
+                    }
+                    for i in range(L)
+                }
 
             # 3) 批量解码循环：已完成的会话继续喂数据保持 batch 形状，但其状态
             # 在写回时用"完成时刻的快照"，避免把续喂的重复 token 灌进会话记忆
-            generated = [[] for _ in range(B)]
+            generated: list[list[int]] = [[] for _ in range(B)]
             finished = [False] * B
             frozen: list[dict[int, dict[str, torch.Tensor]] | None] = [None] * B
-            next_ids = torch.tensor(
-                [[int(logits.argmax())] for logits in prefill_logits], device=self.device)
+            next_ids = torch.empty((B, 1), dtype=torch.long, device=self.device)
             for b in range(B):
-                generated[b].append(int(next_ids[b, 0]))
+                nxt = self._sample(prefill_logits[b], temperature, top_p,
+                                   recent_ids[b], rep_penalty, no_repeat_ngram)
+                if nxt >= len(self.tok.id_to_bytes):
+                    finished[b] = True
+                    frozen[b] = _snapshot_slot(b)
+                    next_ids[b, 0] = 0
+                else:
+                    generated[b].append(nxt)
+                    recent_ids[b].append(nxt)
+                    next_ids[b, 0] = nxt
+                    if "\n\n" in self.tok.decode(generated[b]):
+                        finished[b] = True
+                        frozen[b] = _snapshot_slot(b)
 
             with torch.no_grad():
                 for _ in range(max_new_tokens - 1):
@@ -733,28 +783,28 @@ class Engine:
                     next_ids = torch.empty((B, 1), dtype=torch.long, device=self.device)
                     for b in range(B):
                         if finished[b]:
-                            next_ids[b, 0] = generated[b][-1]
+                            next_ids[b, 0] = generated[b][-1] if generated[b] else 0
                             continue
                         nxt = self._sample(out.logits[b, -1], temperature, top_p,
-                                           generated[b], 1.25)
-                        generated[b].append(nxt)
-                        next_ids[b, 0] = nxt
-                        if self.tok.decode(generated[b]).endswith("\n\n"):
+                                           recent_ids[b], rep_penalty, no_repeat_ngram)
+                        if nxt >= len(self.tok.id_to_bytes):
                             finished[b] = True
-                            # 该会话的最终状态 = 喂入停止 token 之前的那份
-                            frozen[b] = {
-                                i: {k: stacked[i][k][b:b + 1].contiguous()
-                                    for k in stacked[i]}
-                                for i in range(L)
-                            }
+                            frozen[b] = _snapshot_slot(b)
+                            next_ids[b, 0] = generated[b][-1] if generated[b] else 0
+                            continue
+                        generated[b].append(nxt)
+                        recent_ids[b].append(nxt)
+                        next_ids[b, 0] = nxt
+                        if "\n\n" in self.tok.decode(generated[b]):
+                            finished[b] = True
+                            # 该会话的最终状态 = 喂入停止 token 之前的那份（从实时 stacked_cache 读取）
+                            frozen[b] = _snapshot_slot(b)
 
-            # 4) 把批量状态写回各会话（完成的会话用冻结快照）
+            # 4) 把批量状态写回各会话（完成的会话用冻结快照，未完成的从 stacked_cache 切片）
             for b, s in enumerate(sessions):
+                snap = frozen[b] if frozen[b] is not None else _snapshot_slot(b)
                 for i in range(L):
-                    src = frozen[b][i] if frozen[b] is not None else {
-                        k: stacked[i][k][b:b + 1].contiguous() for k in stacked[i]
-                    }
-                    s.cache.update(layer_idx=i, offset=0, **src)
+                    s.cache.update(layer_idx=i, offset=0, **snap[i])
 
             results = []
             for b, s in enumerate(sessions):
@@ -774,6 +824,7 @@ class Engine:
     def complete_from_messages(
         self, persona_name: str, messages: list[dict], max_new_tokens: int = 512,
         temperature: float = 1.0, top_p: float = 0.9,
+        rep_penalty: float = 1.25, no_repeat_ngram: int = 8,
     ) -> dict:
         """无会话模式：每请求把完整 messages 重新 prefill（Transformer 式）。
         与 session 模式对比即可展示 RWKV 状态缓存的收益。
@@ -786,20 +837,16 @@ class Engine:
             raise KeyError(f"unknown persona: {persona_name}")
         prompt = build_transcript(messages)
 
-        self._prune_sessions()
         session = Session(
             session_id=uuid.uuid4().hex[:12],
             persona_name=persona_name,
             cache=self._cache_for(self.personas[persona_name]),
             context_replay=0,
         )
-        try:
-            # 直接走流式实现（拿到 prefill/decode 统计与退化护栏），但历史已在
-            # prompt 里，不再重复回放；remember=None 表示历史由调用方拼好。
-            chunks = list(self._stream_prompt(
-                session, prompt, max_new_tokens, temperature, top_p,
-                rep_penalty=1.25, no_repeat_ngram=8, remember=None,
-            ))
-            return chunks[-1]
-        finally:
-            self.drop_session(session.session_id)
+        # 直接走流式实现（拿到 prefill/decode 统计与退化护栏），但历史已在
+        # prompt 里，不再重复回放；remember=None 表示历史由调用方拼好。
+        chunks = list(self._stream_prompt(
+            session, prompt, max_new_tokens, temperature, top_p,
+            rep_penalty=rep_penalty, no_repeat_ngram=no_repeat_ngram, remember=None,
+        ))
+        return chunks[-1]

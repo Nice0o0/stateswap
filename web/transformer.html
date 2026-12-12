@@ -613,7 +613,7 @@ stage("ln", 3, "LayerNorm：先把每个 token 的数值尺度摆正", "进注�
 
   const row = document.createElement("div");
   row.className = "mat-row";
-  const b1 = matBlock("LayerNorm 之前 (x₀ 的末尾)", "每个词的 64 维原始激活");
+  const b1 = matBlock("LayerNorm 之前 (x₀ 的末尾)", `每个词的 ${d} 维原始激活`);
   heatmap(b1.host, vecMat(ST.x0, T, d).slice(-3), {
     cell: 9, diverging: true, ylabels: TOK.slice(-3).map(t => t + " (原)"),
     onCell: (r, c, v) => `第 ${c} 维 = ${fmt(v)}`
@@ -670,6 +670,7 @@ stage("qkv", 4, "Q / K / V：把同一份激活投影成三种角色", "注意�
   const L1 = ST.layers[0];
   const row = document.createElement("div");
   row.className = "mat-row";
+  const cards = {};
   for (const [key, name, desc] of [
     ["q", "Q 查询", `(${T}, ${d}) 我想找什么`],
     ["k", "K 索引", `(${T}, ${d}) 我是什么标签`],
@@ -680,6 +681,7 @@ stage("qkv", 4, "Q / K / V：把同一份激活投影成三种角色", "注意�
       cell: 9, diverging: true, ylabels: TOK,
       onCell: (r, c, v) => `${TOK[r]} 第 ${c} 维 = ${fmt(v)}`
     });
+    cards[key] = b.wrap;
     row.appendChild(b.wrap);
   }
   root.appendChild(row);
@@ -687,10 +689,20 @@ stage("qkv", 4, "Q / K / V：把同一份激活投影成三种角色", "注意�
   const tabBar = document.createElement("div");
   tabBar.className = "tabs";
   tabBar.innerHTML = `<span style="font-size:12.5px;color:var(--muted);align-self:center">
-    同一份 h₁，经过三个不同的权重矩阵：</span>
-    <button class="on" data-k="q">Q = h₁ W_Q</button>
+    同一份 h₁，经过三个不同的权重矩阵（点击高亮对应矩阵）：</span>
+    <button class="on" data-k="all">全部</button>
+    <button data-k="q">Q = h₁ W_Q</button>
     <button data-k="k">K = h₁ W_K</button>
     <button data-k="v">V = h₁ W_V</button>`;
+  tabBar.addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    tabBar.querySelectorAll("button").forEach(b => b.classList.toggle("on", b === btn));
+    const sel = btn.dataset.k;
+    for (const [k, el] of Object.entries(cards)) {
+      el.style.opacity = (sel === "all" || sel === k) ? "1" : "0.3";
+    }
+  });
   root.appendChild(tabBar);
 
   const why = document.createElement("div");
@@ -884,7 +896,7 @@ stage("attn", 5, "打分 → 掩码 → softmax：谁该被看见", "这一步�
   why2.innerHTML = `<h5>为什么要因果掩码</h5>
     <p>生成时模型只能看到「已出现的词」。若允许看未来，训练时它会直接把答案抄过来，
     推理时答案还不存在——训练与推理不一致，模型完全不可用。
-    掩码把 $(r,c)$ with $c > r$ 置 −∞，softmax 后权重恰好 0。
+    掩码把满足 <code>c &gt; r</code> 的位置 <code>(r, c)</code> 置 −∞，softmax 后权重恰好 0。
     上三角的灰格就是被遮住的部分，<em>它们不是"权重很小"，而是精确的 0</em>。</p>`;
   root.appendChild(why2);
 
@@ -1090,7 +1102,7 @@ stage("head", 8, "输出头：向量变回词表打分", "最后一步才是「�
   row.className = "mat-row";
   const b1 = matBlock("最终 LN 后的 x", `(${d},) 一个向量`);
   heatmap(b1.host, [reshape(hd.x_final, 1, d)[0]], {
-    cell: 9, diverging: true, ylabels: ["x"], legendNote: "横着看就是这 64 个数",
+    cell: 9, diverging: true, ylabels: ["x"], legendNote: `横着看就是这 ${d} 个数`,
     onCell: (r, c, v) => `第 ${c} 维 = ${fmt(v)}`
   });
   row.appendChild(b1.wrap);
@@ -1109,7 +1121,7 @@ stage("head", 8, "输出头：向量变回词表打分", "最后一步才是「�
   const topW = hd.top_words, topP = hd.top_probs;
   const tgtId = ST.target_id;
   bars.innerHTML = topW.map((w, i) =>
-    `<div class="bar"><span>${w}${D.task.tokens.indexOf(w) === tgtId ? " ✓" : ""}</span>
+    `<div class="bar"><span>${esc(w)}${D.task.tokens.indexOf(w) === tgtId ? " ✓" : ""}</span>
      <div class="track"><div class="fill ${D.task.tokens.indexOf(w) === tgtId ? "pos" : ""}"
        style="width:${Math.max(0.6, topP[i] * 100).toFixed(2)}%"></div></div>
      <b>${(topP[i] * 100).toFixed(2)}%</b></div>`
@@ -1132,7 +1144,7 @@ stage("head", 8, "输出头：向量变回词表打分", "最后一步才是「�
     inner.className = "bars";
     const mx = Math.max(...probs);
     inner.innerHTML = words.map((w, i) =>
-      `<div class="bar" style="grid-template-columns:78px 1fr 48px"><span>${w}</span>
+      `<div class="bar" style="grid-template-columns:78px 1fr 48px"><span>${esc(w)}</span>
        <div class="track"><div class="fill ${isTrained ? "pos" : ""}"
          style="width:${Math.max(0.8, probs[i] / mx * 100).toFixed(1)}%"></div></div>
        <b>${(probs[i] * 100).toFixed(2)}%</b></div>`).join("");
@@ -1279,7 +1291,7 @@ stage("attribution", 9, "归因：到底是哪一步给出了答案", "扣掉它
     <p>每一步都不是"可选的优化"，而是缺了就崩的功能件：无位置 → ${(ABL.no_pos_emb * 100).toFixed(0)}%，
     无 L1 注意力 → ${(ABL.zero_attn_L1 * 100).toFixed(0)}%，无 L2 注意力 → ${(ABL.zero_attn_L2 * 100).toFixed(0)}%。
     <em>这个模型只有 ${M.params.toLocaleString()} 个参数，但已经完整地展示了 LLM 的骨架</em>——
-    真实模型是同一条链路上把这套结构重复 ${96} 层、每层 ${32} 个头、${d}=12288 维。</p>`;
+    真实模型是同一条链路上把这套结构重复 ${96} 层、每层 ${32} 个头、d=12288 维。</p>`;
   root.appendChild(summary);
 });
 

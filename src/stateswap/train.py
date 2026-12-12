@@ -52,6 +52,15 @@ class TrainConfig:
     meta: dict = field(default_factory=dict)
 
 
+def _parse_train_layers(spec: str | None) -> tuple[int, int] | None:
+    if not spec:
+        return None
+    parts = spec.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"train_layers 格式应为 LO:HI（例如 0:8），收到 {spec!r}")
+    return int(parts[0]), int(parts[1])
+
+
 def _lr_at(step: int, cfg: TrainConfig) -> float:
     if step < cfg.warmup:
         return cfg.lr * (step + 1) / cfg.warmup
@@ -73,9 +82,17 @@ def train_s0(cfg: TrainConfig, device: str = "cuda", progress_fn=None) -> dict:
     s0.init_noise(cfg.s0_init_std)
     resumed_opt = None
     if cfg.resume:
-        prev = load_persona_file(Path(cfg.resume) / "s0.pt")
-        s0.load_stacked(load_s0_payload(prev))
-        opt_path = Path(cfg.resume) / "optimizer.pt"
+        resume_path = Path(cfg.resume)
+        s0_file = resume_path if resume_path.is_file() else resume_path / "s0.pt"
+        prev = load_persona_file(s0_file)
+        resumed_tensor = load_s0_payload(prev)
+        expected = (s0.num_layers, s0.num_heads, s0.head_dim, s0.head_dim)
+        if tuple(resumed_tensor.shape) != expected:
+            raise ValueError(
+                f"resume S₀ 形状 {tuple(resumed_tensor.shape)} 与底座 {expected} 不匹配"
+            )
+        s0.load_stacked(resumed_tensor)
+        opt_path = s0_file.parent / "optimizer.pt"
         resumed_opt = prev.get("optimizer")
         if resumed_opt is None and opt_path.exists():
             resumed_opt = torch.load(opt_path, map_location="cpu", weights_only=True)
@@ -108,8 +125,12 @@ def train_s0(cfg: TrainConfig, device: str = "cuda", progress_fn=None) -> dict:
             p.requires_grad_(lo <= i < hi)
         print(f"layer mask: 只训 L{lo:02d}–L{hi - 1:02d}（{hi - lo}/{s0.num_layers} 层）")
     dataset = S0Dataset(tok, cfg.data, ctx=cfg.ctx, turns=cfg.turns)
+    if len(dataset) == 0:
+        raise ValueError(f"数据集为空: {cfg.data}")
     # 验证集：按 seed 固定切分；loss 不完美，但比"完全不看留出集"可靠
     val_n = int(len(dataset) * cfg.val_frac) if cfg.val_frac > 0 else 0
+    if val_n >= len(dataset):
+        raise ValueError(f"val_frac={cfg.val_frac} 导致训练集为空（样本总数 {len(dataset)}）")
     val_idx = set(random.Random(cfg.seed + 1).sample(range(len(dataset)), val_n)) if val_n else set()
     train_idx = [i for i in range(len(dataset)) if i not in val_idx]
     trainable = [p for p in s0.parameters() if p.requires_grad]
@@ -244,9 +265,13 @@ def train_s0(cfg: TrainConfig, device: str = "cuda", progress_fn=None) -> dict:
             if last_val is not None and last_val < best_val:
                 best_val, best_step = last_val, step + 1
                 _save(out_dir / "s0.best.pt", with_optimizer=False)
-        if (step + 1) % cfg.log_every == 0 or step == 0:
+        if (step + 1) % cfg.log_every == 0 or step == 0 or step + 1 == cfg.steps:
             elapsed = time.time() - t0
-            mem = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0
+            mem = (
+                torch.cuda.max_memory_allocated() / 1e9
+                if str(device).startswith("cuda") and torch.cuda.is_available()
+                else 0
+            )
             avg = running / running_n
             history.append({"step": step + 1, "loss": avg, "lr": lr, "grad_norm": float(gnorm),
                             "s0_inf": s0_inf,
@@ -320,7 +345,7 @@ def main(argv: list[str] | None = None) -> None:
         ctx=args.ctx,
         turns=args.turns,
         init_from=args.init_from,
-        train_layers=tuple(int(x) for x in args.train_layers.split(":")) if args.train_layers else None,
+        train_layers=_parse_train_layers(args.train_layers),
         val_frac=args.val_frac,
         eval_every=args.eval_every,
         resume=args.resume,

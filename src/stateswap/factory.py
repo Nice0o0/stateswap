@@ -1,7 +1,7 @@
 """Persona factory: 人设卡片 → LLM 合成语料 → S₀ 训练 → 评测门禁 → 上线注册。
 
 用法（一条龙，门禁不过则不注册）：
-    python -m stateswap.factory --card persona_cards/keji-neko.json all
+    python -m stateswap.factory --card persona_cards/keji-neko.json --stage all
 
 各阶段可单独执行：generate / train / eval / register。
 
@@ -32,6 +32,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+from .safety import validate_name
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV_KEYS = ("STATESWAP_LLM_BASE_URL", "STATESWAP_LLM_API_KEY", "STATESWAP_LLM_MODEL")
@@ -91,7 +93,7 @@ def load_card(path: str | Path) -> PersonaCard:
         if not (isinstance(d, dict) and d.get("instruction") and d.get("output")):
             raise ValueError(f"seed_dialogs 每条都需要非空 instruction/output（{path}）")
     card = PersonaCard(
-        name=str(raw["name"]).strip(),
+        name=validate_name(str(raw["name"])),
         description=str(raw["description"]),
         style_markers=list(raw["style_markers"]),
         seed_dialogs=raw["seed_dialogs"],
@@ -101,8 +103,6 @@ def load_card(path: str | Path) -> PersonaCard:
         style_min=float(raw.get("style_min", 0.75)),
         correct_min=float(raw.get("correct_min", 0.5)),
     )
-    if not re.fullmatch(r"[\w.-]+", card.name):
-        raise ValueError(f"人格名 {card.name!r} 只能含字母/数字/._-（会用作目录与 URL）")
     return card
 
 
@@ -261,6 +261,7 @@ def generate_corpus(card: PersonaCard, batch_size: int = 12, log=print) -> Path:
     max_calls = (card.n_pairs // max(1, batch_size) + len(topics)) * 2
     while len(pairs) < card.n_pairs and calls < max_calls:
         topic = topics[calls % len(topics)]
+        calls += 1
         need = min(batch_size, card.n_pairs - len(pairs))
         try:
             raw = llm.chat(_gen_messages(card, topic, need))
@@ -284,7 +285,6 @@ def generate_corpus(card: PersonaCard, batch_size: int = 12, log=print) -> Path:
             seen.add(key)
             pairs.append(pair)
             added += 1
-        calls += 1
         log(f"  [{len(pairs)}/{card.n_pairs}] 话题「{topic}」+{added}")
     if len(pairs) < card.n_pairs * 0.8:
         raise SystemExit(

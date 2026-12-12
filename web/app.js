@@ -238,6 +238,7 @@ async function activateSession(id) {
 }
 
 async function newSession() {
+  if (state.sending) return;
   const persona = $("persona-select").value || "none";
   const seed = $("seed-toggle") && $("seed-toggle").checked;
   const s = await api("/v1/sessions", {
@@ -251,6 +252,7 @@ async function newSession() {
 $("btn-new-session").onclick = () => newSession().catch(showErr);
 
 async function removeSession(id) {
+  if (state.sending && state.activeId === id) return;
   await api(`/v1/sessions/${id}`, { method: "DELETE" });
   await loadSessions();
   if (state.activeId === id) {
@@ -261,6 +263,11 @@ async function removeSession(id) {
 
 /* ---------- persona switch (hot swap, ~3ms) ---------- */
 $("persona-select").onchange = async () => {
+  if (state.sending) {
+    const cur = state.sessions.find((x) => x.session_id === state.activeId);
+    if (cur) $("persona-select").value = cur.persona;
+    return;
+  }
   const persona = $("persona-select").value;
   if (!state.activeId) { await newSession().catch(showErr); return; }
   try {
@@ -447,6 +454,7 @@ $("composer").onsubmit = async (ev) => {
   $("btn-send").disabled = true;
   $("btn-send").classList.add("sending");
 
+  let body = null;
   try {
     // 会话可能不存在（全部会话被删后首次发言）：先建会话再渲染，
     // 否则 newSession 重渲染聊天区会把刚创建的气泡清成游离节点
@@ -455,7 +463,7 @@ $("composer").onsubmit = async (ev) => {
     el.value = "";
     el.style.height = "auto";
     addUserBubble(text); // 用户气泡在上
-    const body = addAssistantShell("", null); // "思考中"占位在其下方，随后流式填充
+    body = addAssistantShell("", null); // "思考中"占位在其下方，随后流式填充
 
     const temp = Number($("temp-preset").value);
     const res = await fetch("/v1/chat/completions", {
@@ -470,7 +478,14 @@ $("composer").onsubmit = async (ev) => {
         messages: [{ role: "user", content: text }],
       }),
     });
-    if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const errBody = await res.json();
+        detail = errBody.detail || errBody.error?.message || detail;
+      } catch {}
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -517,6 +532,9 @@ $("composer").onsubmit = async (ev) => {
       loadSessions(); // 刷新侧栏顺序/轮数
     }
   } catch (e) {
+    if (body && body.classList.contains("empty")) {
+      body.closest(".msg-row")?.remove(); // 请求失败时移除"思考中"占位行
+    }
     showErr(e);
   } finally {
     state.sending = false;
@@ -532,7 +550,7 @@ function blockAppendStats(body, stats) {
   body.classList.remove("empty");
   body.appendChild(renderStats(stats));
   const s = state.sessions.find((x) => x.session_id === state.activeId);
-  if (s) s.turns = stats.turns;
+  if (s && stats.turns !== undefined && stats.turns !== null) s.turns = stats.turns;
 }
 
 /* ---------- persona mixer ---------- */
@@ -571,7 +589,8 @@ $("mix-alpha").oninput = () => {
 
 $("btn-mix").onclick = async () => {
   const a = $("mix-a").value, b = $("mix-b").value, alpha = Number($("mix-alpha").value);
-  const name = $("mix-name").value.trim() || `mix-${a}-x-${b}-${alpha.toFixed(2)}`.replace(/\./g, "p");
+  const autoName = `mix-${a}-x-${b}-${alpha.toFixed(2)}`.replace(/\./g, "p").slice(0, 64);
+  const name = $("mix-name").value.trim() || autoName;
   const out = $("mix-result");
   out.className = "muted";
   out.textContent = "混合中…";
@@ -626,23 +645,29 @@ function setTrainResult(cls, text) {
 }
 
 async function pollTrain() {
-  const s = await api("/v1/train/status");
-  if (s.running && s.total) {
-    const pct = Math.round((s.step / s.total) * 100);
-    $("train-progress-bar").style.width = pct + "%";
-    $("train-progress-text").textContent =
-      `step ${s.step}/${s.total} · loss ${s.loss ?? "…"} · lr ${s.lr ?? "…"}`;
-  } else if (s.running === false && pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-    $("btn-train").disabled = false;
-    if (s.error) {
-      setTrainResult("err", "训练失败：" + s.error);
-    } else {
-      $("train-progress-bar").style.width = "100%";
-      setTrainResult("ok", `完成！人格 ${s.persona} 已自动注册，顶栏切换到它即可对话。`);
-      await loadPersonas();
+  try {
+    const s = await api("/v1/train/status");
+    if (s.running && s.total) {
+      const pct = Math.round((s.step / s.total) * 100);
+      $("train-progress-bar").style.width = pct + "%";
+      const lossTxt = s.loss != null ? Number(s.loss).toFixed(4) : "…";
+      const lrTxt = s.lr != null ? Number(s.lr).toExponential(1) : "…";
+      $("train-progress-text").textContent =
+        `step ${s.step}/${s.total} · loss ${lossTxt} · lr ${lrTxt}`;
+    } else if (s.running === false && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      $("btn-train").disabled = false;
+      if (s.error) {
+        setTrainResult("err", "训练失败：" + s.error);
+      } else {
+        $("train-progress-bar").style.width = "100%";
+        setTrainResult("ok", `完成！人格 ${s.persona} 已自动注册，顶栏切换到它即可对话。`);
+        await loadPersonas();
+      }
     }
+  } catch (e) {
+    setTrainResult("err", "获取训练状态失败：" + (e.message || e));
   }
 }
 
